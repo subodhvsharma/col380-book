@@ -1,0 +1,425 @@
+\chapter{Lecture 07: OpenMP Work-Sharing Constructs and Performance Optimization}
+
+\section{Overview}
+This lecture discusses \emph{work-sharing constructs} in OpenMP that allow
+multiple threads to cooperatively execute a computation. We focus on loop-based
+work sharing using \ppinline{for}, different scheduling strategies, reduction
+operations, and the \ppinline{sections} construct. The lecture concludes with a
+comprehensive discussion on performance optimization techniques required to
+achieve scalable parallel execution.
+
+\section{Key Learning Outcomes}
+\begin{itemize}
+    \item Understand the purpose and semantics of OpenMP work-sharing constructs
+    \item Differentiate between static, dynamic, and guided scheduling strategies
+    \item Apply reduction operations safely to avoid race conditions
+    \item Use sections for task-level parallelism
+    \item Identify performance bottlenecks such as load imbalance and false sharing
+    \item Apply optimization techniques to improve parallel efficiency
+\end{itemize}
+
+\section{Work-Sharing Constructs: \ppinline{for}}
+
+The \ppinline{for} work-sharing construct distributes loop iterations among
+threads in a parallel region. It is the most commonly used construct in
+data-parallel OpenMP programs.
+
+\begin{ppnote}
+The \ppinline{for} construct does not create threads; it only divides work among
+threads already created by a surrounding \ppinline{parallel} region.
+\end{ppnote}
+
+\section{Scheduling of Iteration Space}
+
+Scheduling determines how loop iterations are assigned to threads. The choice
+of scheduling strategy has a significant impact on performance.
+
+\subsection{Static Scheduling}
+
+\begin{ppprogram}{Static Scheduling Example}{prog:static}
+\begin{lstlisting}[language=OpenMP]
+#pragma omp parallel for schedule(static, chunk)
+for (int i = 0; i < N; i++) {
+    do_work(i);
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Characteristics:}
+\begin{itemize}
+    \item Iterations assigned in round-robin fashion
+    \item Low runtime overhead
+    \item Deterministic execution
+\end{itemize}
+
+\textbf{Advantages:}
+\begin{itemize}
+    \item Minimal scheduling overhead
+    \item Good cache locality
+\end{itemize}
+
+\textbf{Disadvantages:}
+\begin{itemize}
+    \item Poor load balance for irregular workloads
+\end{itemize}
+
+\textbf{Use Cases:}
+\begin{itemize}
+    \item Uniform computation per iteration
+\end{itemize}
+
+\subsection{Dynamic Scheduling}
+
+\begin{ppprogram}{Dynamic Scheduling Example}{prog:dynamic}
+\begin{lstlisting}[language=OpenMP]
+#pragma omp parallel for schedule(dynamic, chunk)
+for (int i = 0; i < N; i++) {
+    do_work(i);
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Characteristics:}
+\begin{itemize}
+    \item Threads request new chunks on demand
+    \item Scheduling occurs at runtime
+\end{itemize}
+
+\textbf{Advantages:}
+\begin{itemize}
+    \item Improved load balance
+    \item Handles irregular workloads well
+\end{itemize}
+
+\textbf{Disadvantages:}
+\begin{itemize}
+    \item Higher scheduling overhead
+\end{itemize}
+
+\textbf{Use Cases:}
+\begin{itemize}
+    \item Irregular or unpredictable workloads
+\end{itemize}
+
+\subsection{Guided Scheduling}
+
+\begin{itemize}
+    \item Dynamically assigns chunks of iterations to threads
+    \item Chunk size decreases over time
+    \item Balances overhead and load distribution
+\end{itemize}
+
+\section{Reductions}
+
+Reduction operations allow multiple threads to safely combine partial results
+into a single shared value.
+
+\begin{ppnote}
+Reductions avoid race conditions by using private copies and combining them at
+the end of the parallel region.
+\end{ppnote}
+
+\begin{ppprogram}{Reduction Example}{prog:reduction}
+\begin{lstlisting}[language=OpenMP]
+double sum = 0.0;
+#pragma omp parallel for reduction(+:sum)
+for (int i = 0; i < N; i++) {
+    sum += a[i];
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Supported Operators:}
+\[
++, *, \min, \max, \&, |, \&\&, \|, \hat{}
+\]
+
+\textbf{Advantages:}
+\begin{itemize}
+    \item Eliminates explicit locks
+    \item Efficient and scalable
+\end{itemize}
+
+\textbf{Disadvantages:}
+\begin{itemize}
+    \item Limited to predefined operators
+\end{itemize}
+
+\section{Work-Sharing Constructs: Sections}
+
+The \ppinline{sections} construct allows independent blocks of code to execute
+in parallel.
+
+\begin{ppnote}
+Each section is executed exactly once by one thread. An implicit barrier exists
+at the end unless \ppinline{nowait} is used.
+\end{ppnote}
+
+\begin{ppprogram}{Sections Example}{prog:sections}
+\begin{lstlisting}[language=OpenMP]
+#pragma omp parallel
+{
+  #pragma omp sections
+  {
+    #pragma omp section
+    compute_A();
+
+    #pragma omp section
+    compute_B();
+
+    #pragma omp section
+    compute_C();
+  }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Advantages:}
+\begin{itemize}
+    \item Simple expression of task-level parallelism
+\end{itemize}
+
+\textbf{Disadvantages:}
+\begin{itemize}
+    \item Limited scalability
+    \item Static number of tasks
+\end{itemize}
+
+\textbf{Use Cases:}
+\begin{itemize}
+    \item Pipelined tasks
+    \item Overlapping I/O and computation
+    \item Divide-and-conquer algorithms
+\end{itemize}
+
+\section{Performance Optimisation Tips}
+
+These guidelines help in achieving scalable speedup while avoiding common
+parallel performance pitfalls.
+
+\begin{itemize}
+    \item Ensure sufficient parallelism to amortize parallel overheads
+    \item Choose scheduling strategies based on workload regularity
+    \item Prefer reductions over explicit synchronization
+    \item Minimize unnecessary barriers and synchronization
+    \item Avoid false sharing by careful data layout
+    \item Exploit SIMD vectorisation where safe
+    \item Increase available parallelism using loop collapse
+    \item Tune thread count based on problem size
+    \item Avoid locks and memory allocation inside parallel loops
+    \item Prefer task parallelism for irregular applications
+\end{itemize}
+
+
+\section{Problems and Solutions}
+
+\subsection*{Problem 1: Insufficient Work per Thread}
+
+\begin{ppprogram}{Problem: Too Little Parallel Work}{prob:small}
+\begin{lstlisting}[language=OpenMP]
+// Too little work per thread
+#pragma omp parallel for
+for (int i = 0; i < 10; i++) {
+    result[i] = i * 2;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Solution:}
+Parallelism should be applied only when the amount of work per thread is large
+enough to hide thread management and scheduling overheads.
+
+
+\subsection*{Problem 2: Unnecessary Synchronisation}
+
+\begin{ppprogram}{Problem: Implicit Barriers}{prob:barrier}
+\begin{lstlisting}[language=OpenMP]
+#pragma omp parallel
+{
+  #pragma omp for
+  for (int i = 0; i < n; i++) {
+      process_part1(i);
+  }
+
+  #pragma omp for
+  for (int i = 0; i < n; i++) {
+      process_part2(i);
+  }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Solution:}
+Remove unnecessary barriers using \ppinline{nowait} when loops are independent.
+
+
+\subsection*{Problem 3: Poor Load Balance Due to Scheduling}
+
+\begin{ppprogram}{Problem: Inappropriate Scheduling}{prob:schedule}
+\begin{lstlisting}[language=OpenMP]
+#pragma omp parallel for schedule(static)
+for (int i = 0; i < N; i++) {
+    do_irregular_work(i);
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Solution:}
+Use dynamic or guided scheduling for irregular workloads to improve load balance.
+
+\subsection*{Problem 4: Race Conditions in Shared Accumulation}
+
+\begin{ppprogram}{Problem: Manual Accumulation}{prob:race}
+\begin{lstlisting}[language=OpenMP]
+#pragma omp parallel for
+for (int i = 0; i < N; i++) {
+    sum += a[i];
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Solution:}
+Use OpenMP reductions to safely and efficiently combine partial results.
+
+\subsection*{Problem 5: Limited Parallelism in Nested Loops}
+
+\begin{ppprogram}{Problem: Nested Loop Parallelism}{prob:nested}
+\begin{lstlisting}[language=OpenMP]
+#pragma omp parallel for
+for (int i = 0; i < 100; i++) {
+  for (int j = 0; j < 100; j++) {
+      matrix[i][j] = compute(i, j);
+  }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Solution:}
+Use \ppinline{collapse} to expose a larger iteration space to the scheduler.
+
+\subsection*{Problem 6: Missed Vectorisation Opportunities}
+
+\begin{ppprogram}{Problem: Scalar Loop}{prob:scalar}
+\begin{lstlisting}[language=OpenMP]
+#pragma omp parallel for
+for (int i = 0; i < n; i++) {
+    result[i] = a[i] + b[i] * c[i];
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Solution:}
+Use \ppinline{simd} to explicitly enable vectorisation when no dependencies exist.
+
+
+\subsection*{Problem 7: Static Task-Level Parallelism}
+
+\begin{ppprogram}{Problem: Limited Scalability with Sections}{prob:sections}
+\begin{lstlisting}[language=OpenMP]
+#pragma omp parallel
+{
+  #pragma omp sections
+  {
+    #pragma omp section compute_A();
+    #pragma omp section compute_B();
+    #pragma omp section compute_C();
+  }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Solution:}
+Sections are suitable for coarse-grained, fixed tasks. For irregular or dynamic
+workloads, task parallelism provides better scalability.
+
+
+\subsection*{Problem 8: Irregular Workload with Loop Parallelism}
+
+\begin{ppprogram}{Problem: Irregular Application}{prob:irregular}
+\begin{lstlisting}[language=OpenMP]
+#pragma omp parallel for
+for (int i = 0; i < N; i++) {
+    traverse_graph(i);
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\textbf{Solution:}
+Use OpenMP tasks for applications with dynamic or unpredictable work generation.
+
+
+\section{Key Takeaways}
+
+\begin{itemize}
+    \item Performance optimisation is workload dependent
+    \item Scheduling and synchronisation choices dominate scalability
+    \item Reductions and SIMD are safer and faster than manual approaches
+    \item Sections are static; tasks are dynamic
+    \item Correct optimisation balances overhead, locality, and parallelism
+\end{itemize}
+
+
+\section{References}
+\begin{itemize}
+     \item COL 380 - Subodh Sharma,  
+    \emph{Introduction to Parallel and Distributed Programming},  
+    Course slides.
+    
+    \item Ananth Grama, Georg Karypis, Vipin Kumar, and Anshul Gupta,  
+    \emph{Introduction to Parallel Computing}, Addison-Wesley.
+
+    \item Subodh Kumar,  
+    \emph{Introduction to Parallel Programming}, Lecture Notes.
+
+    \item Peter S. Pacheco,  
+    \emph{An Introduction to Parallel Programming}, Morgan Kaufmann.
+
+    \item Maurice Herlihy and Nir Shavit,  
+    \emph{The Art of Multiprocessor Programming}, Morgan Kaufmann.
+
+   
+\end{itemize}
+
+\section{Contribution Statement}
+
+This chapter was transcribed and compiled as part of the COL~380 assignment.
+The contributions were divided as follows:
+
+\begin{itemize}
+
+    \item \textbf{ Mandala Rahul (2022CS11593)} prepared:
+    \begin{itemize}
+        \item Key Learning Outcomes
+        \item Work-Sharing Constructs: \ppinline{for}
+        \item Scheduling of Iteration Space
+        \begin{itemize}
+            \item Static Scheduling
+            \item Dynamic Scheduling
+            \item Guided Scheduling
+        \end{itemize}
+        \item Reductions
+        \item Work-Sharing Constructs: Sections
+        \item Performance Optimisation Tips
+        \item Problems and Solutions
+        \item Key Takeaways
+    \end{itemize}
+
+    \item \textbf{Vinuthna Gangishetty (2023CS11091)} prepared:
+    \begin{itemize}
+        \item Problems and Solutions
+        \item Scheduling of Iteration Space
+        \begin{itemize}
+            \item Static Scheduling
+            \item Dynamic Scheduling
+            \item Guided Scheduling
+        \end{itemize}
+    \end{itemize}
+
+    \item \textbf{Amiti Priyanka (2022CS11614)} prepared:
+    \begin{itemize}
+        \item Problems and Solutions
+        \item Performance Optimisation Tips
+    \end{itemize}
+\end{itemize}
+
+
