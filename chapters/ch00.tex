@@ -1,0 +1,935 @@
+% chapters/ch00.tex — Unbundling OS and Architecture
+
+\chapter{Unbundling OS and Architecture}
+\label{ch:unbundling}
+
+This chapter lays the groundwork for parallel programming by examining the
+hardware and operating-system abstractions that every concurrent program
+depends on.  We begin with the distinction between distributed and concurrent
+computing, trace the evolution of instruction-level parallelism inside a
+single core, introduce threads and processes as the fundamental units of
+software concurrency, survey the memory-management machinery that keeps those
+abstractions working, and close with the cache hierarchy and the
+performance pitfalls that arise when multiple threads share it.
+
+\subsection*{Learning Objectives}
+
+After reading this chapter, you should be able to:
+\begin{enumerate}
+  \item Distinguish between distributed computing (message passing) and
+        concurrent computing (shared memory).
+  \item Explain how instruction-level parallelism, pipelining, and
+        out-of-order execution exploit parallelism within a single core.
+  \item Describe the role of processes, threads, and their mapping to
+        hardware cores.
+  \item Trace the address-translation path from virtual address through the
+        TLB, page table, and cache hierarchy.
+  \item Identify false sharing in multithreaded programs and apply
+        padding or alignment to eliminate it.
+\end{enumerate}
+
+% ============================================================
+\section{Distributed Systems vs.\ Concurrency}
+\label{sec:dist-vs-conc}
+% ============================================================
+
+While the terms are sometimes used interchangeably, there is a precise
+technical difference between \ppterm{distributed computing} and
+\ppterm{concurrency}.
+
+\begin{ppdefn}[title={Communication Models}]
+\begin{itemize}
+  \item \ppemph{Distributed computing} involves physically separate nodes
+        that communicate via \ppterm{message passing}.  The nodes do not
+        share a physical memory space.
+  \item \ppemph{Concurrency} (in the context of this book) refers to
+        multicore or multithreaded architectures in which threads or
+        processes communicate and synchronize through a \ppterm{shared memory}
+        abstraction.
+\end{itemize}
+\end{ppdefn}
+
+% TODO: Add TikZ diagram when tikz libraries are loaded in preamble.
+% Left side: Distributed Systems — Node A <——> Node B via message passing (no shared memory).
+% Right side: Concurrency — Thread 1 and Thread 2 both read/write a shared memory block.
+
+
+% ============================================================
+\section{Concurrency in Hardware}
+\label{sec:hw-concurrency}
+% ============================================================
+
+To understand modern concurrency, we begin with how parallelism exists even
+inside a single core.
+
+\subsection{Instruction-Level Parallelism and Pipelining}
+\label{sec:ilp}
+
+Concurrency in computing began with hardware optimizations on uniprocessors,
+specifically through \ppterm{Instruction-Level Parallelism (ILP)}~\citep{hennessy2017}.  The
+foundational concept behind ILP is \ppterm{pipelined execution}.
+
+In a standard processor, executing an instruction involves a sequence of
+stages:
+
+% TODO: Add TikZ diagram when tikz libraries are loaded in preamble.
+% Four-stage pipeline: Fetch -> Decode -> Execute -> Write-back
+
+When an instruction moves from the \emph{Fetch} stage to the \emph{Decode}
+stage, the fetch hardware becomes idle.  Instead of leaving it idle, the
+processor \emph{pre-fetches} the next instruction.  This overlapping of stages
+allows multiple instructions to be in various stages of execution
+simultaneously, creating parallelism within a single core.
+
+\begin{ppexample}[title={The Laundry Analogy}]
+Imagine doing laundry, which involves washing, drying, and folding.
+In a \emph{sequential} approach, you wash Load~A, dry it, fold it, and only
+then start Load~B.  In a \emph{pipelined} approach, when Load~A moves to the
+dryer you immediately start washing Load~B.  All three resources are utilized
+simultaneously---exactly how CPU instruction pipelining works.
+\end{ppexample}
+
+\subsection{Data Dependencies and Ordering}
+\label{sec:data-deps}
+
+A crucial constraint in pipelining is \ppterm{instruction ordering}.  The
+hardware must respect the logical flow of the program.
+
+Consider two instructions, $i$ and~$j$:
+\begin{itemize}
+  \item Instruction~$i$: Read variable~$x$.
+  \item Instruction~$j$ (occurring later): Write to variable~$x$.
+\end{itemize}
+
+Because both instructions operate on the same variable, there is a
+\ppterm{data dependency}.  The processor cannot execute $j$ before $i$ has
+completed; the pre-fetch unit cannot speculatively execute $j$ while $i$
+remains in the pipeline, as doing so would violate program semantics.
+
+\subsection{Out-of-Order Execution}
+\label{sec:ooo}
+
+To overcome strict-ordering limitations, engineers introduced
+\ppterm{Out-of-Order (OoO) execution} units~\citep{hennessy2017}.  If the hardware detects that
+there is no data dependency between two instructions (e.g., instruction~$A$
+modifies $x$ while instruction~$B$ modifies~$y$), it can rearrange execution
+order to maximize hardware utilization.
+
+\begin{ppnote}[title={Resource Cost of OoO}]
+In modern microprocessors, approximately 40--50\% of the die area is
+devoted to out-of-order execution logic and pre-fetching mechanisms.  This
+logic consumes more on-chip resources than any other single feature.
+\end{ppnote}
+
+\subsection{Superscalar Architectures}
+\label{sec:superscalar}
+
+Moving beyond simple pipelining leads to \ppterm{superscalar} architectures.
+The hardware identifies subsequences of independent instructions within a
+single instruction stream, then replicates pipeline stages (e.g., two
+fetch units, two decode units) so that parallel sub-streams can execute on
+their own pipelines.
+
+\ppterm{Hyper-threading} is a related technique: a single physical core
+exposes two (or more) logical cores, each with its own instruction stream,
+sharing the same execution resources.
+
+\subsection{The Shift to Multicore}
+\label{sec:multicore-shift}
+
+A \ppterm{multicore} processor consists of multiple superscalar cores on a
+single die~\citep{sutter2005}.  Computational entities---processes or threads---are mapped to
+individual cores, enabling true hardware parallelism where separate
+instruction streams execute on separate physical units.
+
+
+% ============================================================
+\section{Processes and Threads}
+\label{sec:processes-threads}
+% ============================================================
+
+\subsection{The Process Abstraction}
+\label{sec:process-abstraction}
+
+A \ppterm{process} is a program under execution~\citep{silberschatz2018}.  The operating system
+manages each process through a \ppterm{Process Control Block (PCB)}, which
+records the process's state, memory regions, and scheduling information.
+Each process owns its own stack, heap, data segment, and code segment.
+
+\begin{ppdefn}[title={Process Isolation}]
+The OS enforces \ppterm{process isolation}: the memory of one process is
+completely separate from that of another.  Even when multiple processes
+execute simultaneously, their address spaces never overlap.  This is a
+critical security guarantee.
+\end{ppdefn}
+
+\subsection{What Is a Thread?}
+\label{sec:what-is-thread}
+
+\begin{ppdefn}[title={Thread}]
+A \ppterm{thread} is the smallest indivisible unit of execution within a
+process.  It represents a single sequential flow of control and shares the
+process's code, data, and heap with other threads, while maintaining its own
+private stack and execution context.
+\end{ppdefn}
+
+\begin{ppexample}[title={Cricket Match Analogy}]
+Think of a cricket match as a process.  The team's shared resources (field,
+equipment budget, coaching staff) correspond to the process's shared memory.
+Each player is a thread---running independently with personal gear (bat, pads,
+gloves) analogous to the thread's private stack and registers.  All players
+participate in the same match, but each performs a different role (batting,
+bowling, fielding), just as threads perform different tasks within the same
+process.
+\end{ppexample}
+
+Every process has a PCB; likewise every thread has a
+\ppterm{Thread Control Block (TCB)}.  The following table summarizes what is
+shared among threads in the same process and what is private to each thread.
+
+\begin{table}[ht]
+  \centering
+  \begin{tabularx}{\textwidth}{XX}
+    \toprule
+    \ppemph{Shared Among Threads} & \ppemph{Private to Each Thread} \\
+    \midrule
+    Code segment (program instructions) & Stack (function calls, local variables) \\
+    Data segment (global/static variables) & Program counter \\
+    Heap (dynamically allocated memory) & CPU registers \\
+    Open files and file descriptors & Thread ID (TID) \\
+    Process resources (sockets, signals) & Thread Control Block (TCB) \\
+    Address space & \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Shared versus private resources in a multithreaded process.}
+  \label{tab:shared-private}
+\end{table}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.75\textwidth]{figures/ch00/multithreading-in-os.png}
+  \caption{Single-threaded versus multithreaded process layout.}
+  \label{fig:single-vs-multi}
+\end{figure}
+
+\subsection{Functions vs.\ Threads}
+\label{sec:func-vs-thread}
+
+Function frames and threads share a surface-level similarity: both use
+stacks to manage local variables and execution paths.  However, function calls
+are inherently \emph{sequential}---the caller pauses and waits for the callee
+to return, forming a linear chain.  Threads, by contrast, are
+\emph{independent} execution paths that can run concurrently on different
+cores.
+
+\begin{pppitfall}[title={``Threads are just functions''}]
+Although a thread's stack structurally resembles a function frame, threads can
+execute in parallel on separate cores, whereas function frames are restricted
+to a single execution path on one core.  Confusing the two leads to incorrect
+reasoning about concurrency and synchronization.
+\end{pppitfall}
+
+\subsection{Types of Threads}
+\label{sec:thread-types}
+
+Threads are fundamentally a \emph{software} abstraction.  They come in two
+flavors:
+
+\begin{enumerate}
+  \item \ppemph{User-Level Threads (ULT):}
+    Managed by a user-level library, invisible to the OS.
+    Context switches are fast (no kernel call) and overhead is low.
+    However, a blocking call blocks the entire process, and true parallelism
+    across multiple cores is not possible.
+
+  \item \ppemph{Kernel-Level Threads (KLT):}
+    Managed by the operating system and fully visible to it.
+    Context switches are slower (kernel intervention required) and overhead is
+    higher.  In return, only the calling thread blocks on a blocking call, and
+    threads can run in parallel on multiple cores.
+\end{enumerate}
+
+\subsection{Thread Mapping to Hardware}
+\label{sec:thread-mapping}
+
+Every user-level thread is associated with a \ppterm{kernel thread}.  The
+kernel thread is what the OS scheduler manages and what actually runs on a
+processor core.  In a multicore system, kernel threads are assigned to
+individual cores, each with its own L1 and L2 caches, potentially sharing a
+larger L3 cache.
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.80\textwidth]{figures/ch00/kernal.png}
+  \caption{Mapping of user threads to kernel threads and their execution on CPU cores.}
+  \label{fig:thread-mapping}
+\end{figure}
+
+
+% ============================================================
+\section{Memory Management}
+\label{sec:memory-mgmt}
+% ============================================================
+
+With processes, threads, and cores in place, the next piece of the puzzle is
+the memory subsystem.  Every instruction that accesses memory must translate
+a virtual address into a physical one, navigate the cache hierarchy, and---in
+rare cases---invoke the operating system to bring data in from disk.
+
+\subsection{Virtual vs.\ Physical Address Space}
+\label{sec:virtual-physical}
+
+A \ppterm{virtual address} is the address generated by a program during
+execution~\citep{patterson2014,silberschatz2018}.  Every process operates within its own virtual address space,
+independent of the actual physical memory layout.  A \ppterm{physical address}
+refers to a real location in the system's main memory (RAM).
+
+Virtual addressing provides several benefits:
+\begin{itemize}
+  \item \ppemph{Process isolation}: each process is prevented from accessing
+        the memory of other processes.
+  \item \ppemph{Simplified programming model}: programs can assume a
+        contiguous memory layout regardless of physical fragmentation.
+  \item \ppemph{Efficient memory utilization}: only actively used portions of
+        a program need to reside in physical memory.
+\end{itemize}
+
+Because programs generate virtual addresses, every memory access must be
+translated into a physical address before data can be fetched.
+
+\subsection{Role of the Memory Management Unit}
+\label{sec:mmu}
+
+The \ppterm{Memory Management Unit (MMU)} is a hardware component that
+translates virtual addresses into physical addresses during instruction
+execution~\citep{patterson2014,intelsdm}.  It works in close coordination with:
+\begin{itemize}
+  \item the \ppterm{Translation Lookaside Buffer (TLB)}, which caches recent
+        translations;
+  \item the \ppterm{page table}, which stores mappings from virtual pages to
+        physical page frames; and
+  \item the cache hierarchy, which stores frequently accessed data blocks.
+\end{itemize}
+
+If the MMU cannot complete translation from cached information alone, it may
+trigger a page table walk or a page fault.
+
+\subsection{Address Translation}
+\label{sec:addr-translation}
+
+\subsubsection{The Translation Lookaside Buffer}
+
+The TLB is a small, fast, associative memory that caches recently used
+virtual-to-physical translations~\citep{hennessy2017}.  Each entry typically contains a virtual
+page number, the corresponding physical page frame number, and access-control
+bits.  Because address translation is required for \emph{every} memory access,
+the TLB lies on the critical path of instruction execution and must be
+extremely fast.
+
+\subsubsection{TLB Hit}
+
+When the required translation is found in the TLB:
+\begin{enumerate}
+  \item The virtual page number is matched against TLB entries.
+  \item The corresponding physical page frame number is retrieved.
+  \item The full physical address is formed by combining the frame number with
+        the page offset.
+\end{enumerate}
+No page table access is required, and the memory access proceeds with minimal
+latency.
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.70\textwidth]{figures/ch00/MMU Address Translation TLB hit.png}
+  \caption{Address translation with a TLB hit.}
+  \label{fig:tlb-hit}
+\end{figure}
+
+\subsubsection{TLB Miss and Page Table Walk}
+
+If the translation is absent from the TLB, a \ppterm{TLB miss} occurs and
+the MMU initiates a \ppterm{page table walk}:
+\begin{enumerate}
+  \item The virtual page number indexes into the page table structure.
+  \item One or more memory accesses locate the relevant page table entry.
+  \item The resulting physical frame address is obtained and inserted into the
+        TLB for future use.
+\end{enumerate}
+
+If the page table entry indicates that the page is not resident in physical
+memory, the MMU raises a \ppterm{page fault}.
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.70\textwidth]{figures/ch00/MMU Address Translation TLB Miss.png}
+  \caption{Address translation with a TLB miss, triggering a page table walk.}
+  \label{fig:tlb-miss}
+\end{figure}
+
+\subsection{Page Tables and Page Faults}
+\label{sec:page-tables}
+
+A page table maps virtual page numbers to physical page frame numbers.  Each
+entry typically includes:
+\begin{itemize}
+  \item the physical page frame address,
+  \item a valid/present bit,
+  \item access permission bits (read, write, execute), and
+  \item status bits (referenced, dirty).
+\end{itemize}
+
+Because modern virtual address spaces are large, page tables are often
+implemented as multi-level or hierarchical structures.  Accessing the page
+table requires memory references, making page table walks significantly
+slower than TLB lookups.
+
+\subsubsection{Page Fault Handling}
+
+A \ppterm{page fault} occurs when the referenced page is not currently present
+in physical memory~\citep{silberschatz2018}.  Causes include:
+\begin{itemize}
+  \item the page has been swapped out to secondary storage,
+  \item the page has never been accessed (demand paging), or
+  \item the access violates protection permissions.
+\end{itemize}
+
+Upon detecting a page fault, the MMU raises an exception.  The operating
+system then:
+\begin{enumerate}
+  \item Identifies the faulting virtual page.
+  \item Selects a free physical frame (possibly evicting an existing page).
+  \item If the evicted page is dirty, writes it back to disk.
+  \item Reads the required page from secondary storage into the selected frame.
+  \item Updates the page table entry with the new frame address.
+  \item Restarts the faulting instruction.
+\end{enumerate}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.70\textwidth]{figures/ch00/Page Fault Handling.png}
+  \caption{The page fault handling workflow.}
+  \label{fig:page-fault}
+\end{figure}
+
+\subsection{Instruction Execution: End-to-End Flow}
+\label{sec:end-to-end}
+
+The full execution path for a memory-referencing instruction involves:
+\begin{enumerate}
+  \item The CPU fetches and decodes the instruction.
+  \item A virtual address is generated for the memory operand.
+  \item The MMU looks up the TLB.
+  \item On a TLB hit, the physical address is formed and used to probe the
+        cache hierarchy.
+  \item On a cache hit, the data is returned and execution continues.
+  \item On a cache miss, the data is fetched from main memory into the cache.
+  \item On a TLB miss, a page table walk obtains the translation, which is
+        inserted into the TLB.
+  \item If the page is not resident, a page fault invokes the OS to bring the
+        page from disk.
+\end{enumerate}
+
+In well-behaved programs the dominant path is: TLB hit $\to$ cache hit.
+Expensive operations---page table walks and disk accesses---occur
+infrequently.
+
+\subsection{Caches and Address Translation (VIPT)}
+\label{sec:vipt}
+
+At first glance, cache lookup and address translation create a circular
+dependency: caches need physical addresses, but physical addresses require
+translation.  Modern processors resolve this with \ppterm{Virtually Indexed,
+Physically Tagged (VIPT)} cache designs.
+
+In a VIPT cache~\citep{hennessy2017}:
+\begin{itemize}
+  \item The cache index is derived from the virtual address offset (the lower
+        bits, which are identical in virtual and physical addresses).
+  \item The cache tag is compared using the translated physical address.
+\end{itemize}
+
+This allows the cache lookup and TLB lookup to proceed \emph{in parallel},
+reducing effective memory access latency.  Physical tags prevent aliasing and
+synonym problems where multiple virtual addresses map to the same physical
+location.
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.70\textwidth]{figures/ch00/VIPT Cache.png}
+  \caption{Virtually Indexed, Physically Tagged (VIPT) cache design.}
+  \label{fig:vipt}
+\end{figure}
+
+\subsection{Performance Implications}
+\label{sec:mem-perf}
+
+\begin{ppkey}[title={The Memory Wall}]
+Processor speeds have increased far faster than main-memory latencies, a
+disparity known as the \ppterm{memory wall}~\citep{hennessy2017,drepper2007}.  A large fraction of execution
+time in modern programs is spent waiting for memory rather than computing.
+This effect is amplified in parallel systems, where memory access patterns
+determine scalability.
+\end{ppkey}
+
+Caches are implemented in fast static memory (SRAM), which is expensive and
+power-hungry.  They must remain small to meet area and energy constraints, so
+multiple levels (L1, L2, L3) balance speed against capacity.  Limited cache
+size means cache misses are unavoidable, making \ppterm{locality of reference}
+a critical factor in performance.
+
+Page faults are the most expensive memory events: they require OS
+intervention, context switching, and disk I/O---latency on the order of
+millions of CPU cycles.  Memory management systems are therefore designed to
+keep page faults as rare, exceptional events.
+
+\begin{pppitfall}[title={Cache Miss $\neq$ Page Fault}]
+A cache miss means the data is not in cache but may still reside in main
+memory.  A page fault means the page is not in physical memory at all and must
+be fetched from disk.  A TLB miss does not imply a page fault either---in most
+cases the page table walk succeeds without OS involvement.
+\end{pppitfall}
+
+
+% ============================================================
+\section{Caches and False Sharing}
+\label{sec:caches-false-sharing}
+% ============================================================
+
+\subsection{Cache Hierarchy}
+\label{sec:cache-hierarchy}
+
+When the CPU executes a memory operation such as \ppinline{a[i] -> tmp},
+data must travel from memory to a register~\citep{hennessy2017,drepper2007}.  Main-memory (DRAM) latency is on
+the order of 50--100\,ns, while an L1 cache hit takes roughly 1--2\,ns.
+Caches exploit two forms of locality:
+
+\begin{itemize}
+  \item \ppterm{Temporal locality}: recently accessed data is likely to be
+        accessed again soon.
+  \item \ppterm{Spatial locality}: data near recently accessed data is likely
+        to be accessed soon.
+\end{itemize}
+
+Modern multicore processors typically provide:
+\begin{itemize}
+  \item \ppemph{L1 cache} --- private per core, $\sim$1--2\,ns,
+        32--64\,KB.
+  \item \ppemph{L2 cache} --- private or shared between a pair of cores,
+        $\sim$4--10\,ns, 256\,KB--1\,MB.
+  \item \ppemph{L3 cache} --- shared across all cores, $\sim$10--30\,ns,
+        several MB.
+\end{itemize}
+
+\subsubsection{UMA vs.\ NUMA}
+
+In a \ppterm{UMA (Uniform Memory Access)} architecture all cores share a
+single pool of main memory with equal access latency.
+
+In a \ppterm{NUMA (Non-Uniform Memory Access)} architecture each processor
+(or group of processors) has its own local memory~\citep{drepper2007}.  Accessing local memory is
+fast; accessing memory on a remote node incurs additional latency.
+
+\begin{ppnote}[title={NUMA-Aware Programming}]
+In NUMA systems, data placement matters.  If a thread frequently accesses
+data on a remote node, performance degrades.  NUMA-aware allocation policies
+(e.g., \ppinline{numactl}, first-touch) mitigate this.
+\end{ppnote}
+
+\subsection{Cache Line Granularity and Coherence}
+\label{sec:cacheline}
+
+A \ppterm{cache line} (also called a cache block) is the smallest unit of data
+transfer between main memory and cache.  On most modern x86 and ARM
+processors, a cache line is \ppemph{64 bytes}.
+
+When a program requests a single 4-byte integer, the CPU fetches the entire
+64-byte cache line that contains it.  This is what enables spatial locality:
+neighboring array elements within the same cache line are effectively free to
+access once the line is loaded.
+
+\begin{ppdefn}[title={Cache Coherence}]
+In a multicore system, each core has its own private L1/L2 cache.  When
+multiple cores cache the same memory location and one core modifies it, the
+other cores' copies become stale.  \ppterm{Cache coherence} is a hardware
+protocol that ensures all cores observe a consistent view of memory~\citep{adve1996}.  When
+Core~1 writes to a cache line that Core~2 also holds, the protocol
+\emph{invalidates} Core~2's copy, forcing it to re-fetch the updated data.
+\end{ppdefn}
+
+\subsection{False Sharing and the Ping-Pong Effect}
+\label{sec:false-sharing}
+
+\begin{ppdefn}[title={False Sharing}]
+\ppterm{False sharing} occurs when two or more threads on different cores
+modify \emph{different} variables that happen to reside on the \emph{same}
+cache line~\citep{chapman2008}.  Although the threads are not logically sharing data, the
+coherence protocol treats the entire cache line as the unit of sharing,
+causing repeated invalidations.
+\end{ppdefn}
+
+Consider the following struct with two threads:
+
+\begin{ppprogram}{Counters without padding (false sharing)}{prog:false-sharing}
+\begin{lstlisting}[language=C11]
+typedef struct {
+    long x;    // Thread A increments x
+    long y;    // Thread B increments y
+} Counters;
+
+Counters c;    // x and y likely on same cache line
+
+// Thread A:
+for (long i = 0; i < N; i++) c.x++;
+
+// Thread B:
+for (long i = 0; i < N; i++) c.y++;
+\end{lstlisting}
+\end{ppprogram}
+
+Here \ppinline{c.x} and \ppinline{c.y} are adjacent in memory.  Since
+\ppinline{sizeof(long)} is typically 8 bytes and a cache line is 64 bytes,
+both fields almost certainly share a cache line.
+
+The \ppterm{ping-pong effect} unfolds as follows:
+\begin{enumerate}
+  \item Core~1 (Thread~A) writes to \ppinline{c.x}; the cache line is marked
+        \emph{Modified} in Core~1's cache.
+  \item Core~2 (Thread~B) wants to write to \ppinline{c.y}; the coherence
+        protocol detects Core~1's modified copy.  Core~1's line is transferred,
+        and Core~2 obtains the line.
+  \item Core~1 wants to write to \ppinline{c.x} again; the line has been
+        invalidated and must be re-fetched.
+  \item This cycle repeats for every iteration---the cache line bounces between
+        the two cores.
+\end{enumerate}
+
+The result is severe performance degradation, often orders of magnitude slower
+than the uncontended case.
+
+\begin{ppkey}[title={False Sharing Is a Performance Bug, Not a Correctness Bug}]
+The program produces correct results; it is simply much slower than necessary.
+\end{ppkey}
+
+\subsection{Fix: Cache Line Padding}
+\label{sec:padding}
+
+The solution is to ensure that variables accessed by different threads reside
+on different cache lines by inserting padding:
+
+\begin{ppprogram}{Counters with padding (no false sharing)}{prog:padded}
+\begin{lstlisting}[language=C11]
+#define CACHE_LINE_SIZE 64
+
+typedef struct {
+    long x;
+    char pad[CACHE_LINE_SIZE - sizeof(long)]; // padding
+    long y;
+} CountersPadded;
+
+CountersPadded c;
+// Now x and y are on separate cache lines
+\end{lstlisting}
+\end{ppprogram}
+
+Alternatively, C11 provides \ppinline{alignas}:
+
+\begin{ppprogram}{Using \texttt{alignas} for cache line alignment}{prog:alignas}
+\begin{lstlisting}[language=C11]
+#include <stdalign.h>
+
+typedef struct {
+    alignas(64) long x;
+    alignas(64) long y;
+} CountersPadded;
+\end{lstlisting}
+\end{ppprogram}
+
+With padding, Core~1 and Core~2 operate on independent cache lines, and no
+coherence traffic is generated between them.
+
+\begin{ppexample}[title={Row-Major vs.\ Column-Major Traversal}]
+A 2D array \ppinline{A[M][N]} stored in row-major order (the C convention)
+benefits from spatial locality when traversed row by row: consecutive elements
+occupy adjacent memory locations and share cache lines.  Column-major
+traversal jumps by \ppinline{N * sizeof(element)} bytes per access, causing a
+cache miss at nearly every step.
+
+\begin{lstlisting}[language=C11]
+// Row-major (cache-friendly):
+for (int i = 0; i < M; i++)
+    for (int j = 0; j < N; j++)
+        sum += A[i][j];
+
+// Column-major (cache-unfriendly):
+for (int j = 0; j < N; j++)
+    for (int i = 0; i < M; i++)
+        sum += A[i][j];
+\end{lstlisting}
+\end{ppexample}
+
+
+% ============================================================
+\subsection*{Key Takeaways}
+
+\begin{ppkey}[title={Chapter Summary}]
+\begin{itemize}
+  \item Distributed systems communicate via message passing; concurrent
+        systems share memory.  This book focuses on the latter.
+  \item Modern cores extract parallelism through pipelining, out-of-order
+        execution, and superscalar issue---but single-core scaling has limits,
+        motivating the shift to multicore.
+  \item Threads share a process's address space but have private stacks and
+        registers.  User-level threads are fast but cannot exploit multiple
+        cores; kernel-level threads can.
+  \item Every memory access traverses the TLB and cache hierarchy; page
+        faults are rare but catastrophically expensive.
+  \item False sharing---threads writing to different variables on the same
+        cache line---causes severe performance degradation.  Padding or
+        \ppinline{alignas} eliminates it.
+\end{itemize}
+\end{ppkey}
+
+% ============================================================
+\section*{Exercises}
+\label{sec:ch00-exercises}
+% ============================================================
+
+\begin{ppexercises}
+
+% --- From priyanshu.tex: Problems and Solutions ---
+
+\ppexercise{Explain the fundamental difference between a ``Distributed'' system and a ``Concurrent'' system as defined in this chapter.}
+
+\ppexercise{In a 4-stage pipeline, why does the ``Fetch'' hardware remain idle in a non-pipelined execution, and how does pipelining fix this?}
+
+\ppexercise{Why do modern microprocessors devote 40--50\% of their die area to Out-of-Order (OoO) execution units if strict instruction ordering is required for correctness?}
+
+\ppexercise{What is the relationship between Superscalar architectures and Multicore architectures?}
+
+% --- From main.tex: Threads Questions ---
+
+\ppexercise{Consider the following CPU tasks performed by a running program. For each task, determine whether it requires a \ppemph{User-Level Thread (ULT)} or a \ppemph{Kernel-Level Thread (KLT)} for correct and efficient execution.
+\begin{enumerate}
+  \item Perform a blocking disk read operation from a file descriptor.
+  \item Execute a purely CPU-bound numerical computation loop.
+  \item Handle an incoming network request using blocking sockets.
+  \item Manage thousands of lightweight concurrent tasks with minimal context-switch overhead.
+  \item Run multiple threads simultaneously on different CPU cores.
+\end{enumerate}}
+
+\ppexercise{In a multicore system, which of the following are true? (Select all that apply.)
+\begin{enumerate}[label=(\alph*)]
+  \item Each kernel thread may run on a different CPU core.
+  \item All cores must share the same L1 cache.
+  \item L1 and L2 caches are typically private to each core.
+  \item L3 cache is commonly shared among cores.
+\end{enumerate}}
+
+\ppexercise{Fill in the blanks (choose the correct option).
+
+A system is running two processes, P1 and P2. Each process has two threads: P1 has threads T1 and T2, and P2 has threads T3 and T4. The CPU switches execution from T1 to T2, and later from T2 to T3.
+
+\begin{enumerate}
+  \item The switch from T1 to T2 is a \underline{\hspace{3cm}} context switch.\\
+        (a) process-level \quad (b) thread-level \quad (c) interrupt-driven
+
+  \item The switch from T2 to T3 is a \underline{\hspace{3cm}} context switch.\\
+        (a) thread-level \quad (b) process-level \quad (c) cache-level
+
+  \item During a thread context switch, the CPU state is saved in the \underline{\hspace{2cm}} of the outgoing thread.\\
+        (a) PCB \quad (b) TCB \quad (c) stack frame
+
+  \item The Thread Control Block (TCB) stores information such as \underline{\hspace{2cm}}, \underline{\hspace{2cm}}, and thread state.\\
+        (a) thread ID \quad (b) file descriptor table \quad (c) register values
+
+  \item A process-level context switch requires switching the \underline{\hspace{2cm}} in addition to the thread state.\\
+        (a) cache memory \quad (b) address space \quad (c) CPU frequency
+\end{enumerate}}
+
+\ppexercise{A student writes the following explanation:
+
+``Function calls and threads are the same because both use stacks and both allow parallel execution on multiple cores.''
+
+\begin{enumerate}
+  \item Identify all incorrect claims.
+  \item Rewrite the explanation correctly in no more than 3 sentences.
+\end{enumerate}}
+
+% --- From shailesh_memory_mangement.tex: Practice Problems ---
+
+\ppexercise{Explain why virtual memory is necessary even on systems with large physical memory. What problems would arise if programs used only physical addresses?}
+
+\ppexercise{Describe the role of the Translation Lookaside Buffer (TLB). Why must it be extremely fast compared to other components of the memory hierarchy?}
+
+\ppexercise{Differentiate clearly between:
+\begin{enumerate}[label=(\alph*)]
+  \item a cache miss,
+  \item a TLB miss, and
+  \item a page fault.
+\end{enumerate}
+For each case, state whether operating system intervention is required.}
+
+\ppexercise{Consider a program that exhibits poor spatial locality. How would this affect cache performance? Would it necessarily increase the number of page faults? Explain.}
+
+\ppexercise{During execution, a memory access experiences a TLB miss but does not cause a page fault. Explain the sequence of events that follows.}
+
+\ppexercise{Why are page faults considered catastrophic for performance? Identify the system components involved in servicing a page fault.}
+
+\ppexercise{Modern processors often perform cache lookup and TLB lookup in parallel. Explain how this is possible without violating correctness.}
+
+% --- From main.tex: Caches & False Sharing Problems ---
+
+\ppexercise{A system has a 64-byte cache line. A \ppinline{double} is 8 bytes. How many consecutive \ppinline{double} values fit in one cache line? If a program accesses \ppinline{a[0]}, which elements of array \ppinline{a} are brought into cache?}
+
+\ppexercise{Two threads run on two different cores. Thread~1 reads and writes variable \ppinline{A}, and Thread~2 reads and writes variable \ppinline{B}. Both \ppinline{A} and \ppinline{B} are \ppinline{int} (4 bytes) and are located at addresses that differ by 8 bytes. Will false sharing occur? Explain.}
+
+\ppexercise{Describe a struct layout that avoids false sharing for two \ppinline{long} counters accessed by two different threads. Assume a 64-byte cache line and \ppinline{sizeof(long) = 8}.}
+
+\ppexercise{In a NUMA system with two nodes, a program allocates a large array on Node~0 and then runs two threads---one on each node. Both threads access the entire array. Which thread will experience worse performance and why?}
+
+\ppexercise{Explain the difference between cache coherence and memory consistency.}
+
+\ppexercise{Consider an array \ppinline{int results[NUM\_THREADS]} where each thread~$i$ writes to \ppinline{results[i]}. If \ppinline{NUM\_THREADS = 4} and \ppinline{sizeof(int) = 4}, will false sharing occur? How would you fix it?}
+
+\ppexercise{A program traverses a $1024 \times 1024$ matrix of \ppinline{int} (4 bytes each). The L1 cache is 32\,KB with 64-byte cache lines. Estimate the number of L1 cache misses for row-major vs.\ column-major traversal. Assume a cold (empty) cache.}
+
+\ppexercise{A parallel program uses an array of \ppinline{double} accumulators, one per thread. Each thread only writes to its own accumulator. Explain why performance may still degrade with 8 threads and propose a fix.}
+
+\end{ppexercises}
+
+\subsection*{Solutions}
+
+% --- Solutions to priyanshu.tex problems ---
+
+\ppemph{Exercise 0.1} (Defining Concurrency):
+Distributed systems involve distinct locations (nodes) communicating via \ppemph{message passing} (no shared physical memory). Concurrent systems involve multiple threads or processes synchronizing and communicating via a \ppemph{shared memory abstraction}.
+
+\ppemph{Exercise 0.2} (Pipeline Utilization):
+In non-pipelined execution, the CPU waits for an instruction to complete all 4 stages before starting the next. This leaves the ``Fetch'' hardware idle during Decode, Execute, and Write-back. Pipelining fixes this by ``pre-fetching'' the next instruction as soon as the current instruction moves to the Decode stage.
+
+\ppemph{Exercise 0.3} (Resource Allocation):
+While correctness requires logical ordering, many instructions are independent (no data dependencies). OoO units identify these instructions and execute them while others might be stalled. This massive investment masks latency and keeps execution units busy.
+
+\ppemph{Exercise 0.4} (Superscalar vs.\ Multicore):
+A Superscalar architecture replicates pipeline stages within a \emph{single} core to handle multiple instruction streams. A Multicore architecture scales this up by placing multiple such Superscalar cores onto a single chip.
+
+% --- Solutions to main.tex thread problems ---
+
+\ppemph{Exercise 0.5} (Thread Classification):
+\begin{enumerate}
+  \item \ppemph{KLT} --- Disk read operations involve the operating system, so a kernel-managed thread is required to handle the blocking safely.
+  \item \ppemph{ULT} --- A purely computational task can be efficiently managed at the user level without involving the kernel.
+  \item \ppemph{KLT} --- Since network I/O can block, kernel-level threads are needed to ensure other threads continue executing.
+  \item \ppemph{ULT} --- Handling a large number of lightweight tasks with low overhead is best achieved using user-level threading.
+  \item \ppemph{KLT} --- Running threads in parallel on multiple CPU cores requires kernel scheduling support.
+\end{enumerate}
+
+\ppemph{Exercise 0.6} (Multicore System):
+(a), (c), (d)
+
+\ppemph{Exercise 0.7} (Context Switching):
+\begin{enumerate}
+  \item (b)
+  \item (b)
+  \item (b)
+  \item (a), (c)
+  \item (b)
+\end{enumerate}
+
+\ppemph{Exercise 0.8} (Functions vs.\ Threads):
+\begin{enumerate}
+  \item \ppemph{Incorrect claims:}
+  \begin{itemize}
+    \item ``Function calls and threads are the same'' --- incorrect. Function calls are sequential execution units within a single thread, while threads are independent execution paths that can run concurrently.
+    \item ``Both allow parallel execution on multiple cores'' --- incorrect. Function calls execute sequentially on the same thread and do not inherently run in parallel.
+  \end{itemize}
+
+  \item \ppemph{Corrected explanation:}
+  Function calls are executed sequentially within a single thread using the call stack. Threads are independent execution paths that may run concurrently, potentially on multiple cores. While both use stacks, only threads enable parallel execution.
+\end{enumerate}
+
+% --- Solutions to shailesh_memory_mangement.tex problems ---
+
+\ppemph{Exercise 0.9} (Virtual Memory Necessity):
+Virtual memory provides abstraction, protection, and flexibility in memory usage. By allowing each process to operate in its own virtual address space, the system ensures isolation between processes and simplifies program design.
+
+Without virtual memory, programs would need to manage physical memory explicitly, leading to fragmentation, security vulnerabilities, and difficulty in multiprogramming. Virtual memory also enables techniques such as demand paging, allowing programs to use more memory than is physically available.
+
+\ppemph{Exercise 0.10} (Role of the TLB):
+The Translation Lookaside Buffer caches recently used virtual-to-physical address translations. Because every memory access requires address translation, TLB access lies on the critical execution path.
+
+If TLB access were slow, the cost of translation would negate the benefits of caching. Therefore, the TLB must be extremely fast and is typically implemented using highly associative hardware.
+
+\ppemph{Exercise 0.11} (Cache Miss vs.\ TLB Miss vs.\ Page Fault):
+A cache miss occurs when the requested data is not found in the cache but may still be present in main memory. It is handled entirely in hardware.
+
+A TLB miss occurs when the required address translation is not found in the TLB. In most cases, the page table contains the translation, and hardware performs a page table walk.
+
+A page fault occurs when the page table indicates that the requested page is not present in physical memory. Page faults require operating system intervention and often involve disk I/O.
+
+\ppemph{Exercise 0.12} (Poor Spatial Locality):
+Poor spatial locality leads to frequent cache misses because consecutive memory accesses do not fall within the same cache lines.
+
+However, poor spatial locality does not necessarily imply an increase in page faults. Page faults depend on whether entire pages are resident in memory, not on fine-grained access patterns within a page.
+
+\ppemph{Exercise 0.13} (TLB Miss Without Page Fault):
+On a TLB miss, the MMU initiates a page table walk. If the corresponding page table entry is valid, the physical page frame number is obtained.
+
+The translation is then inserted into the TLB, and instruction execution resumes. No operating system involvement is required as long as the page is resident in physical memory.
+
+\ppemph{Exercise 0.14} (Page Fault Cost):
+Page faults are extremely expensive because they involve operating system execution, context switching, and disk I/O.
+
+Servicing a page fault requires interaction between the CPU, MMU, operating system kernel, disk subsystem, and memory management structures, resulting in latency several orders of magnitude higher than normal memory access.
+
+\ppemph{Exercise 0.15} (Parallel Cache and TLB Lookup):
+Parallel cache and TLB lookup is possible because the page offset bits of a virtual address are identical to those of the physical address.
+
+These bits can be used to index into the cache while the TLB performs translation. Physical address tags are then used to verify correctness, ensuring both performance and correctness.
+
+% --- Solutions to main.tex caches problems ---
+
+\ppemph{Exercise 0.16} (Cache Line Capacity):
+$64 / 8 = 8$ doubles per cache line. Accessing \ppinline{a[0]} brings \ppinline{a[0]} through \ppinline{a[7]} into cache (assuming \ppinline{a} is cache-line aligned).
+
+\ppemph{Exercise 0.17} (False Sharing Detection):
+Yes. Since both variables are within 8 bytes of each other and a cache line is 64 bytes, they almost certainly reside on the same cache line. Each write by one thread will invalidate the other thread's cached copy of the line, causing false sharing.
+
+\ppemph{Exercise 0.18} (Struct Layout to Avoid False Sharing):
+\begin{lstlisting}[language=C11]
+typedef struct {
+    long counter1;
+    char pad[64 - sizeof(long)]; // 56 bytes of padding
+    long counter2;
+} PaddedCounters;
+\end{lstlisting}
+Now \ppinline{counter1} is on one cache line and \ppinline{counter2} is on a different cache line, eliminating false sharing.
+
+\ppemph{Exercise 0.19} (NUMA Performance):
+The thread running on Node~1 will experience worse performance because it must access memory on Node~0 (remote access) for every cache miss. The thread on Node~0 accesses local memory. Remote memory access on NUMA systems can be 1.5--3$\times$ slower than local access.
+
+\ppemph{Exercise 0.20} (Cache Coherence vs.\ Memory Consistency):
+\ppemph{Cache coherence} ensures that all cores see the same value for a single memory location---if Core~1 writes to address \ppinline{X}, Core~2 will eventually see that updated value. \ppemph{Memory consistency} defines the order in which memory operations (reads and writes to potentially different locations) appear to execute across all cores. Coherence is about a single location; consistency is about the ordering of operations across multiple locations.
+
+\ppemph{Exercise 0.21} (Array False Sharing):
+Yes, false sharing will occur. Four ints occupy $4 \times 4 = 16$ bytes, which is less than one 64-byte cache line, so all four elements share a cache line. Fix by padding:
+\begin{lstlisting}[language=C11]
+struct PaddedResult {
+    int value;
+    char pad[64 - sizeof(int)]; // 60 bytes padding
+};
+struct PaddedResult results[NUM_THREADS];
+// Each thread writes: results[tid].value++;
+\end{lstlisting}
+
+\ppemph{Exercise 0.22} (Row-Major vs.\ Column-Major Cache Misses):
+\begin{itemize}
+  \item Total elements: $1024 \times 1024 = 1{,}048{,}576$.
+  \item Elements per cache line: $64 / 4 = 16$.
+  \item \ppemph{Row-major:} We get a miss every 16 elements (one miss per cache line). Total misses $= 1{,}048{,}576 / 16 = 65{,}536$.
+  \item \ppemph{Column-major:} Each access jumps by $1024 \times 4 = 4096$ bytes (far exceeding one cache line). Assuming the cache cannot hold an entire row, nearly every access is a miss. Total misses $\approx 1{,}048{,}576$.
+\end{itemize}
+Column-major traversal produces roughly $16\times$ more cache misses.
+
+\ppemph{Exercise 0.23} (Accumulator False Sharing):
+With \ppinline{sizeof(double) = 8} bytes, 8 accumulators occupy $8 \times 8 = 64$ bytes, fitting in a single cache line. Even though each thread writes to a distinct element, the hardware coherence protocol operates at cache-line granularity, so every write by any thread invalidates the line for all other cores (false sharing). Fix: pad each accumulator to 64 bytes so that each resides on its own cache line.
