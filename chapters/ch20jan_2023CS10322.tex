@@ -1,0 +1,132 @@
+\chapter{Lecture: 20 January --- OpenMP Scheduling, Reductions, and Optimization}
+\label{ch:20jan}
+
+\noindent
+\textbf{Transcribed by:} Ayush Singh\\
+\textbf{Entry No:} 2023CS10322\\
+\textbf{Mode:} Individual submission\\
+\textbf{Lecture Date:} 20 January\\
+\textbf{Course:} COL380
+
+\vspace{1em}
+
+\section*{Scope}
+This transcription covers the complete lecture segment of 20 January, including board notes, slide content, code syntax, and performance advice. Important asides (pitfalls, constraints, and assumptions) are included.
+
+\section{OpenMP Scheduling Strategies}
+\subsection*{Slide: Loop Scheduling Strategies}
+The lecture discussed how programmers can control the \emph{chunking} of iterations and select scheduling strategies at the language level using OpenMP. Three categories are provided by the runtime:
+
+\paragraph{Static Scheduling.}
+Used when workload per iteration is uniform. Iterations are pre-assigned before execution begins, typically in a round-robin manner. The programmer can specify a chunk size:
+\begin{verbatim}
+#pragma omp parallel for schedule(static, chunk_size)
+\end{verbatim}
+\noindent
+\textbf{Note:} Assignment occurs at compile/init time.
+
+\paragraph{Dynamic Scheduling.}
+Recommended when workloads are irregular or not load-balanced. Chunks are assigned on demand: once a thread finishes, it requests more work.
+\begin{verbatim}
+#pragma omp parallel for schedule(dynamic, chunk_size)
+\end{verbatim}
+\noindent
+\textbf{Property:} Better load balancing; scheduling occurs at runtime.
+
+\paragraph{Guided Scheduling.}
+Begins with large chunks and progressively decreases the chunk size as execution proceeds (assigned as reading/experimentation).
+
+\subsection*{Comparing Scheduling Types}
+\begin{itemize}
+  \item \textbf{Static:} Uniform/regular workload; pre-allocated (compile/init).
+  \item \textbf{Dynamic:} Irregular/variable workload; on-request at runtime.
+  \item \textbf{Guided:} Progressively changing; decreasing chunks.
+\end{itemize}
+
+\section{Reduction Operations}
+Reductions combine partial results from multiple threads into a single shared variable.
+
+\subsection{Syntax and Mechanism}
+\begin{verbatim}
+#pragma omp parallel for reduction(+:sum)
+\end{verbatim}
+Here, \texttt{sum} is the shared logical variable, while each thread holds a private local copy (e.g., \texttt{sumLocal}) that is combined at the end.
+
+\subsection{Correctness and Constraints}
+\begin{itemize}
+  \item Avoids data races without \texttt{atomic} or \texttt{critical}.
+  \item Reductions are over \textbf{operators}, not functions.
+  \item Operators are typically \textbf{commutative and associative}.
+\end{itemize}
+
+\subsection{Supported Operators}
+\[
++, \; *, \; \min, \; \max, \; \&, \; |, \; \oplus
+\]
+(\(\oplus\) denotes bitwise XOR.)
+
+\section{Task-Based Parallelism and Sections}
+The lecture distinguished:
+\begin{itemize}
+  \item \textbf{Data Parallelism (SIMD):} Single instruction, multiple data.
+  \item \textbf{Task-Based Parallelism (MIMD):} Multiple instructions, multiple data; tasks (e.g., functions \(f, g\)) may have dependencies.
+\end{itemize}
+
+\subsection{OpenMP Sections}
+\begin{verbatim}
+#pragma omp parallel
+{
+  #pragma omp sections
+  {
+    #pragma omp section
+    { compute_A(); }
+
+    #pragma omp section
+    { compute_B(); }
+
+    #pragma omp section
+    { compute_C(); }
+  } // implicit barrier at end (unless nowait)
+}
+\end{verbatim}
+
+\paragraph{Execution Nuances.}
+Each section executes \textbf{only once}. There is an implicit barrier at the end of the \texttt{sections} block (unless \texttt{nowait}). If only one thread exists, execution is sequential with unspecified order.
+
+\section{Performance Optimization Tips}
+Writing parallel code requires awareness of what compilers avoid optimizing inside parallel regions.
+
+\subsection{Managing Overhead}
+Thread creation and management incur overhead. To mask it, ensure sufficient parallelism; as a rule of thumb, an iteration space of \(10^4\) to \(10^5\) can justify \(\sim 8\) threads.
+
+\subsection{SIMD Vectorization}
+\begin{verbatim}
+#pragma omp simd
+\end{verbatim}
+Exploits intra-core parallelism (vector units). Unsafe when:
+\begin{itemize}
+  \item Loop-carried dependencies,
+  \item Memory aliasing (overlapping regions),
+  \item Complex branching.
+\end{itemize}
+
+\subsection{Loop Collapse}
+\begin{verbatim}
+#pragma omp parallel for collapse(2)
+for (i = 0; i < n; i++) {
+  for (j = 0; j < m; j++) {
+    M[i][j] = f(i, j);
+  }
+}
+\end{verbatim}
+\noindent
+The two loops are replaced by a single iteration space of size \(n \times m\).
+
+\subsection{General Best Practices}
+\begin{itemize}
+  \item \textbf{Minimize synchronization:} Use \texttt{nowait} when barriers are unnecessary.
+  \item \textbf{Avoid false sharing:} Separate frequently accessed variables into distinct cache lines.
+  \item \textbf{Memory allocation:} Lift allocations out of parallel regions.
+  \item \textbf{Loop unrolling:} Reduce loop overhead (start/termination checks).
+\end{itemize}
+
