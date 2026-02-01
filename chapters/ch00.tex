@@ -12,6 +12,22 @@ software concurrency, survey the memory-management machinery that keeps those
 abstractions working, and close with the cache hierarchy and the
 performance pitfalls that arise when multiple threads share it.
 
+\subsection*{Learning Objectives}
+
+After reading this chapter, you should be able to:
+\begin{enumerate}
+  \item Distinguish between distributed computing (message passing) and
+        concurrent computing (shared memory).
+  \item Explain how instruction-level parallelism, pipelining, and
+        out-of-order execution exploit parallelism within a single core.
+  \item Describe the role of processes, threads, and their mapping to
+        hardware cores.
+  \item Trace the address-translation path from virtual address through the
+        TLB, page table, and cache hierarchy.
+  \item Identify false sharing in multithreaded programs and apply
+        padding or alignment to eliminate it.
+\end{enumerate}
+
 % ============================================================
 \section{Distributed Systems vs.\ Concurrency}
 \label{sec:dist-vs-conc}
@@ -50,7 +66,7 @@ inside a single core.
 \label{sec:ilp}
 
 Concurrency in computing began with hardware optimizations on uniprocessors,
-specifically through \ppterm{Instruction-Level Parallelism (ILP)}.  The
+specifically through \ppterm{Instruction-Level Parallelism (ILP)}~\citep{hennessy2017}.  The
 foundational concept behind ILP is \ppterm{pipelined execution}.
 
 In a standard processor, executing an instruction involves a sequence of
@@ -94,7 +110,7 @@ remains in the pipeline, as doing so would violate program semantics.
 \label{sec:ooo}
 
 To overcome strict-ordering limitations, engineers introduced
-\ppterm{Out-of-Order (OoO) execution} units.  If the hardware detects that
+\ppterm{Out-of-Order (OoO) execution} units~\citep{hennessy2017}.  If the hardware detects that
 there is no data dependency between two instructions (e.g., instruction~$A$
 modifies $x$ while instruction~$B$ modifies~$y$), it can rearrange execution
 order to maximize hardware utilization.
@@ -122,7 +138,7 @@ sharing the same execution resources.
 \label{sec:multicore-shift}
 
 A \ppterm{multicore} processor consists of multiple superscalar cores on a
-single die.  Computational entities---processes or threads---are mapped to
+single die~\citep{sutter2005}.  Computational entities---processes or threads---are mapped to
 individual cores, enabling true hardware parallelism where separate
 instruction streams execute on separate physical units.
 
@@ -135,7 +151,7 @@ instruction streams execute on separate physical units.
 \subsection{The Process Abstraction}
 \label{sec:process-abstraction}
 
-A \ppterm{process} is a program under execution.  The operating system
+A \ppterm{process} is a program under execution~\citep{silberschatz2018}.  The operating system
 manages each process through a \ppterm{Process Control Block (PCB)}, which
 records the process's state, memory regions, and scheduling information.
 Each process owns its own stack, heap, data segment, and code segment.
@@ -173,7 +189,7 @@ shared among threads in the same process and what is private to each thread.
 
 \begin{table}[ht]
   \centering
-  \begin{tabular}{ll}
+  \begin{tabularx}{\textwidth}{XX}
     \toprule
     \ppemph{Shared Among Threads} & \ppemph{Private to Each Thread} \\
     \midrule
@@ -184,7 +200,7 @@ shared among threads in the same process and what is private to each thread.
     Process resources (sockets, signals) & Thread Control Block (TCB) \\
     Address space & \\
     \bottomrule
-  \end{tabular}
+  \end{tabularx}
   \caption{Shared versus private resources in a multithreaded process.}
   \label{tab:shared-private}
 \end{table}
@@ -219,23 +235,19 @@ reasoning about concurrency and synchronization.
 Threads are fundamentally a \emph{software} abstraction.  They come in two
 flavors:
 
-\begin{table}[ht]
-  \centering
-  \begin{tabular}{lll}
-    \toprule
-    \ppemph{Feature} & \ppemph{User-Level Threads (ULT)} & \ppemph{Kernel-Level Threads (KLT)} \\
-    \midrule
-    Management          & User-level library        & Operating system \\
-    Visibility to OS    & Invisible                 & Visible \\
-    Context switching   & Fast (no kernel call)     & Slower (kernel intervention) \\
-    Blocking            & Blocks entire process     & Only the calling thread blocks \\
-    True parallelism    & No (single core)          & Yes (multiple cores) \\
-    Overhead            & Low                       & Higher \\
-    \bottomrule
-  \end{tabular}
-  \caption{Comparison of user-level and kernel-level threads.}
-  \label{tab:ult-vs-klt}
-\end{table}
+\begin{enumerate}
+  \item \ppemph{User-Level Threads (ULT):}
+    Managed by a user-level library, invisible to the OS.
+    Context switches are fast (no kernel call) and overhead is low.
+    However, a blocking call blocks the entire process, and true parallelism
+    across multiple cores is not possible.
+
+  \item \ppemph{Kernel-Level Threads (KLT):}
+    Managed by the operating system and fully visible to it.
+    Context switches are slower (kernel intervention required) and overhead is
+    higher.  In return, only the calling thread blocks on a blocking call, and
+    threads can run in parallel on multiple cores.
+\end{enumerate}
 
 \subsection{Thread Mapping to Hardware}
 \label{sec:thread-mapping}
@@ -268,7 +280,7 @@ rare cases---invoke the operating system to bring data in from disk.
 \label{sec:virtual-physical}
 
 A \ppterm{virtual address} is the address generated by a program during
-execution.  Every process operates within its own virtual address space,
+execution~\citep{patterson2014,silberschatz2018}.  Every process operates within its own virtual address space,
 independent of the actual physical memory layout.  A \ppterm{physical address}
 refers to a real location in the system's main memory (RAM).
 
@@ -290,7 +302,7 @@ translated into a physical address before data can be fetched.
 
 The \ppterm{Memory Management Unit (MMU)} is a hardware component that
 translates virtual addresses into physical addresses during instruction
-execution.  It works in close coordination with:
+execution~\citep{patterson2014,intelsdm}.  It works in close coordination with:
 \begin{itemize}
   \item the \ppterm{Translation Lookaside Buffer (TLB)}, which caches recent
         translations;
@@ -308,7 +320,7 @@ trigger a page table walk or a page fault.
 \subsubsection{The Translation Lookaside Buffer}
 
 The TLB is a small, fast, associative memory that caches recently used
-virtual-to-physical translations.  Each entry typically contains a virtual
+virtual-to-physical translations~\citep{hennessy2017}.  Each entry typically contains a virtual
 page number, the corresponding physical page frame number, and access-control
 bits.  Because address translation is required for \emph{every} memory access,
 the TLB lies on the critical path of instruction execution and must be
@@ -374,7 +386,7 @@ slower than TLB lookups.
 \subsubsection{Page Fault Handling}
 
 A \ppterm{page fault} occurs when the referenced page is not currently present
-in physical memory.  Causes include:
+in physical memory~\citep{silberschatz2018}.  Causes include:
 \begin{itemize}
   \item the page has been swapped out to secondary storage,
   \item the page has never been accessed (demand paging), or
@@ -429,7 +441,7 @@ dependency: caches need physical addresses, but physical addresses require
 translation.  Modern processors resolve this with \ppterm{Virtually Indexed,
 Physically Tagged (VIPT)} cache designs.
 
-In a VIPT cache:
+In a VIPT cache~\citep{hennessy2017}:
 \begin{itemize}
   \item The cache index is derived from the virtual address offset (the lower
         bits, which are identical in virtual and physical addresses).
@@ -453,7 +465,7 @@ location.
 
 \begin{ppkey}[title={The Memory Wall}]
 Processor speeds have increased far faster than main-memory latencies, a
-disparity known as the \ppterm{memory wall}.  A large fraction of execution
+disparity known as the \ppterm{memory wall}~\citep{hennessy2017,drepper2007}.  A large fraction of execution
 time in modern programs is spent waiting for memory rather than computing.
 This effect is amplified in parallel systems, where memory access patterns
 determine scalability.
@@ -487,7 +499,7 @@ cases the page table walk succeeds without OS involvement.
 \label{sec:cache-hierarchy}
 
 When the CPU executes a memory operation such as \ppinline{a[i] -> tmp},
-data must travel from memory to a register.  Main-memory (DRAM) latency is on
+data must travel from memory to a register~\citep{hennessy2017,drepper2007}.  Main-memory (DRAM) latency is on
 the order of 50--100\,ns, while an L1 cache hit takes roughly 1--2\,ns.
 Caches exploit two forms of locality:
 
@@ -514,7 +526,7 @@ In a \ppterm{UMA (Uniform Memory Access)} architecture all cores share a
 single pool of main memory with equal access latency.
 
 In a \ppterm{NUMA (Non-Uniform Memory Access)} architecture each processor
-(or group of processors) has its own local memory.  Accessing local memory is
+(or group of processors) has its own local memory~\citep{drepper2007}.  Accessing local memory is
 fast; accessing memory on a remote node incurs additional latency.
 
 \begin{ppnote}[title={NUMA-Aware Programming}]
@@ -539,7 +551,7 @@ access once the line is loaded.
 In a multicore system, each core has its own private L1/L2 cache.  When
 multiple cores cache the same memory location and one core modifies it, the
 other cores' copies become stale.  \ppterm{Cache coherence} is a hardware
-protocol that ensures all cores observe a consistent view of memory.  When
+protocol that ensures all cores observe a consistent view of memory~\citep{adve1996}.  When
 Core~1 writes to a cache line that Core~2 also holds, the protocol
 \emph{invalidates} Core~2's copy, forcing it to re-fetch the updated data.
 \end{ppdefn}
@@ -550,7 +562,7 @@ Core~1 writes to a cache line that Core~2 also holds, the protocol
 \begin{ppdefn}[title={False Sharing}]
 \ppterm{False sharing} occurs when two or more threads on different cores
 modify \emph{different} variables that happen to reside on the \emph{same}
-cache line.  Although the threads are not logically sharing data, the
+cache line~\citep{chapman2008}.  Although the threads are not logically sharing data, the
 coherence protocol treats the entire cache line as the unit of sharing,
 causing repeated invalidations.
 \end{ppdefn}
@@ -657,6 +669,27 @@ for (int j = 0; j < N; j++)
 
 
 % ============================================================
+\subsection*{Key Takeaways}
+
+\begin{ppkey}[title={Chapter Summary}]
+\begin{itemize}
+  \item Distributed systems communicate via message passing; concurrent
+        systems share memory.  This book focuses on the latter.
+  \item Modern cores extract parallelism through pipelining, out-of-order
+        execution, and superscalar issue---but single-core scaling has limits,
+        motivating the shift to multicore.
+  \item Threads share a process's address space but have private stacks and
+        registers.  User-level threads are fast but cannot exploit multiple
+        cores; kernel-level threads can.
+  \item Every memory access traverses the TLB and cache hierarchy; page
+        faults are rare but catastrophically expensive.
+  \item False sharing---threads writing to different variables on the same
+        cache line---causes severe performance degradation.  Padding or
+        \ppinline{alignas} eliminates it.
+\end{itemize}
+\end{ppkey}
+
+% ============================================================
 \section*{Exercises}
 \label{sec:ch00-exercises}
 % ============================================================
@@ -676,21 +709,13 @@ for (int j = 0; j < N; j++)
 % --- From main.tex: Threads Questions ---
 
 \ppexercise{Consider the following CPU tasks performed by a running program. For each task, determine whether it requires a \ppemph{User-Level Thread (ULT)} or a \ppemph{Kernel-Level Thread (KLT)} for correct and efficient execution.
-
-\medskip
-\noindent
-\begin{tabular}{clc}
-\toprule
-\ppemph{Task No.} & \ppemph{CPU Task Description} & \ppemph{Thread Type (ULT / KLT)} \\
-\midrule
-1 & Perform a blocking disk read operation from a file descriptor. & \\
-2 & Execute a purely CPU-bound numerical computation loop. & \\
-3 & Handle an incoming network request using blocking sockets. & \\
-4 & Manage thousands of lightweight concurrent tasks with & \\
-  & minimal context-switch overhead. & \\
-5 & Run multiple threads simultaneously on different CPU cores. & \\
-\bottomrule
-\end{tabular}}
+\begin{enumerate}
+  \item Perform a blocking disk read operation from a file descriptor.
+  \item Execute a purely CPU-bound numerical computation loop.
+  \item Handle an incoming network request using blocking sockets.
+  \item Manage thousands of lightweight concurrent tasks with minimal context-switch overhead.
+  \item Run multiple threads simultaneously on different CPU cores.
+\end{enumerate}}
 
 \ppexercise{In a multicore system, which of the following are true? (Select all that apply.)
 \begin{enumerate}[label=(\alph*)]
