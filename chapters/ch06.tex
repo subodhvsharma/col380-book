@@ -1,0 +1,881 @@
+\chapter{OpenMP: Critical Sections and Atomic Operations}
+\label{ch:critical-atomic}
+
+
+\let\ppexercise\undefined
+\newenvironment{ppexercise}{%
+  \refstepcounter{ppexcounter}%
+  \par\noindent\textbf{Exercise \theppexcounter.}%
+}{%
+  \par
+}
+
+
+\section*{Learning Outcomes}
+\addcontentsline{toc}{section}{Learning Outcomes}
+
+\begin{enumerate}
+    \item Distinguish between mutual exclusion and atomicity as distinct synchronization concepts, and prove through counterexamples that neither property implies the other in concurrent programming.
+    \item Explain the difference between data races and atomicity violations, understanding that every data race is an atomicity violation but not all atomicity violations involve data races.
+    \item Apply the \texttt{\#pragma omp critical} directive to protect multi-statement critical sections in OpenMP programs, including the use of named critical sections.
+    \item Use the \texttt{\#pragma omp atomic} directive for simple read-modify-write operations on single shared variables, and recognize the restrictions on which operations can be made atomic.
+    \item Compare the performance characteristics of atomic operations versus critical sections, and select the appropriate synchronization mechanism based on correctness requirements and performance.
+    \item Identify and avoid common performance pitfalls in parallel summation and reduction operations, particularly the anti-pattern of placing atomic updates inside tight loops.
+\end{enumerate}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+\section*{Recap from Previous Lecture}
+\addcontentsline{toc}{section}{Recap from Previous Lecture}
+
+\begin{itemize}
+    \item OpenMP provides synchronization primitives including barriers (ensuring all threads reach a synchronization point before proceeding) and locks (for mutual exclusion).
+    \item The \texttt{omp\_set\_lock()} and \texttt{omp\_unset\_lock()} functions provide explicit locking mechanisms for protecting critical regions.
+    \item The \texttt{nowait} clause can remove implicit barriers for improved performance when synchronization is not required.
+    \item Locks help achieve race-freedom in critical regions by ensuring orderly access to shared resources through mutual exclusion.
+    \item A fundamental question emerged: how does mutual exclusion differ from atomicity, and does one imply the other?
+\end{itemize}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+\section{Mutual Exclusion and Atomicity: Fundamental Concepts}
+\label{sec:me-vs-atomicity}
+
+This section explores two fundamental but often conflated concepts in concurrent programming: mutual exclusion and atomicity. Understanding their relationship---and their independence---is critical for writing correct parallel programs.
+
+\subsection{Definitions}
+
+\begin{ppdefn}
+\ppterm{\\Mutual Exclusion (M.E.)}\index{mutual exclusion} ensures that only one thread accesses a critical section at any given moment. Multiple threads may be executing concurrently in other parts of the program, but they are \emph{serialized} with respect to accessing the protected region. Mutual exclusion prevents simultaneous execution of the same code by multiple threads.
+\end{ppdefn}
+
+\begin{ppdefn}
+\ppterm{\\Atomicity}\index{atomicity} guarantees that a thread's actions appear as a single \emph{indivisible} step to other threads. From the perspective of all other threads, an atomic operation either has not started or has fully completed---there is no observable intermediate state. Atomicity is about the visibility of partial effects, not about preventing concurrent execution.
+\end{ppdefn}
+
+\begin{ppkey}
+\\The key distinction: Mutual exclusion is about \emph{when} threads execute (serialization). Atomicity is about \emph{what} other threads can observe (indivisibility of effects).
+\end{ppkey}
+
+\subsection{Does Mutual Exclusion Imply Atomicity?}
+
+\begin{ppquestion}
+\textbf{\\If a thread uses mutual exclusion (e.g., locks) to protect its updates, does that guarantee atomicity with respect to all observers?}
+
+\textbf{Answer:} No. Mutual exclusion only prevents simultaneous execution among threads that \emph{follow the same locking discipline}. If other parts of the program access the same data without acquiring the lock, they can observe intermediate states, violating atomicity.
+\end{ppquestion}
+
+\paragraph{Counterexample: Mutual Exclusion Without Atomicity}
+
+Consider a writer thread that uses a lock to update two variables:
+
+\begin{ppprogram}{Writer uses lock, reader does not}{prog:me-not-atomic}
+\begin{lstlisting}[language=C]
+
+x = 0;
+y = 0;
+omp_lock_t m;
+omp_init_lock(&m);
+
+#pragma omp parallel sections shared(x, y, a, b, m)
+{
+    #pragma omp section // Thread 1 (writer)
+    {
+        omp_set_lock(&m);
+        x = 1;
+        y = 1;
+        omp_unset_lock(&m);
+    }
+
+    #pragma omp section // Thread 2 (reader - no lock!)
+    {
+        // Without a lock, this thread can interleave its reads
+        // between the writer's updates to x and y.
+        a = x;   // could see 1
+        b = y;   // could still see 0
+    }
+}
+
+printf("Reader saw: a=%d, b=%d\n", a, b);
+omp_destroy_lock(&m);
+
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppanalysis}
+\begin{itemize}
+    \item Thread~1 uses mutual exclusion to protect its writes to \texttt{x} and \texttt{y}.
+    \item However, Thread~2 reads these variables \emph{without} acquiring the lock.
+    \item Thread~2 can interleave its reads between Thread~1's two write operations.
+    \item Possible observation: Thread~2 sees $(x,y) = (1,0)$, an intermediate state.
+    \item The writer used mutual exclusion, but the update is \emph{not atomic} with respect to all observers.
+\end{itemize}
+\end{ppanalysis}
+
+\begin{ppkey}
+\\Therefore: Mutual exclusion $\not\Rightarrow$ atomicity.
+\end{ppkey}
+
+\subsection{Does Atomicity Imply Mutual Exclusion?}
+
+\begin{ppquestion}
+\textbf{\\If an operation is atomic, does that mean only one thread can execute it at a time?}
+
+\textbf{Answer:} No. Atomicity means the operation appears indivisible to observers, but multiple threads can execute the same atomic operation \emph{concurrently}. The hardware or runtime ensures that the individual memory updates are serialized, but the threads themselves are not mutually excluded from the operation.
+\end{ppquestion}
+
+\paragraph{Counterexample: Atomicity Without Mutual Exclusion}
+
+Consider a parallel program where multiple threads increment a shared counter using atomic operations:
+
+\begin{center}
+    \includegraphics[width=0.75\textwidth]{media/atomic_not_imply_me.jpeg}
+    \captionof{figure}{Concurrent atomic increments: Multiple threads execute atomic operations concurrently without mutual exclusion.}
+    \label{fig:atomic-not-me}
+\end{center}
+
+\begin{ppprogram}{Concurrent atomic increments}{prog:atomic-not-me}
+\begin{lstlisting}[language=C]
+#include <omp.h>
+#include <stdio.h>
+
+int main(void) {
+    int counter = 0;
+    const int N = 1000000;
+    
+    double start = omp_get_wtime();
+    
+    #pragma omp parallel num_threads(4)
+    {
+        #pragma omp for
+        for (int i = 0; i < N; i++) {
+            #pragma omp atomic
+            counter++;  // Atomic increment
+        }
+    }
+    
+    double end = omp_get_wtime();
+    
+    printf("Final counter value: %d\n", counter);
+    printf("Expected value: %d\n", N);
+    printf("Time elapsed: %f seconds\n", end - start);
+    printf("All 4 threads ran concurrently!\n");
+    
+    return 0;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppanalysis}
+\begin{itemize}
+    \item \textbf{Concurrent execution:} All 4 threads execute the loop simultaneously on different cores. There is no lock preventing threads from running the \texttt{counter++} statement at the same time.
+    
+    \item \textbf{Atomicity guaranteed:} Each \texttt{\#pragma omp atomic} increment is compiled to a hardware atomic instruction. The hardware ensures each increment is an indivisible read--modify--write operation.
+    
+    \item \textbf{Serialization at memory level only:} When multiple threads attempt to increment \texttt{counter} simultaneously, the memory controller serializes the actual memory updates---one increment completes before the next begins. But this serialization happens at the \emph{hardware level}, not by blocking threads.
+    
+    \item \textbf{No mutual exclusion:} Threads are \emph{not} waiting for each other to finish the entire loop iteration or even the increment statement. They continue executing concurrently. The only serialization is at the exact moment of the memory operation.
+    
+    \item \textbf{Correctness:} Final counter value equals \texttt{N} (no lost updates) because each increment is atomic.
+    
+    \item \textbf{Performance:} If we used \texttt{\#pragma omp critical} instead, only one thread could execute the increment at a time, significantly reducing parallelism and increasing execution time.
+\end{itemize}
+\end{ppanalysis}
+
+\begin{ppquestion}
+\textbf{\\What would happen if we removed \texttt{\#pragma omp atomic}?}
+
+\textbf{Answer:} Without the atomic directive, \texttt{counter++} becomes three separate operations: (1) read \texttt{counter}, (2) add 1, (3) write back. Multiple threads could interleave these operations, leading to lost updates. The final value would be less than \texttt{N}, demonstrating a data race. The atomic directive makes the entire read--modify--write indivisible.
+\end{ppquestion}
+
+\begin{ppkey}
+\\Therefore: Atomicity $\not\Rightarrow$ mutual exclusion.
+\end{ppkey}
+
+\subsection{Summary: Independence of Concepts}
+
+\begin{ppkey}
+\textbf{\\Key Takeaway:}
+\begin{itemize}
+    \item Mutual exclusion and atomicity are \emph{related but distinct} concepts.
+    \item Neither property implies the other.
+    \item Mutual exclusion: only one thread executes the protected region at a time (among those following the locking protocol).
+    \item Atomicity: the operation appears indivisible to all observers, regardless of concurrent execution.
+    \item For correctness, you may need one, both, or neither, depending on the specific concurrency requirement.
+\end{itemize}
+\end{ppkey}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+\section{Data Races and Atomicity Violations}
+\label{sec:races-vs-violations}
+
+This section examines the relationship between two types of concurrency bugs: data races and atomicity violations.
+
+\subsection{Definitions and Relationship}
+
+\begin{ppdefn}
+\ppterm{\\Data Race}\index{data race} occurs when:
+\begin{enumerate}
+    \item Two or more threads access the \emph{same} memory location concurrently.
+    \item At least one of the accesses is a \emph{write}.
+    \item There is \emph{no proper synchronization} (e.g., locks, atomics, barriers) establishing an ordering between the accesses.
+\end{enumerate}
+A data race is a low-level memory safety violation that produces undefined behavior.
+\end{ppdefn}
+
+\begin{ppdefn}
+\ppterm{\\Atomicity Violation}\index{atomicity violation} occurs when a sequence of operations that the programmer intends to be \emph{effectively indivisible} is interleaved by another thread, causing an unintended outcome. The individual operations may be properly synchronized (no data race), but their \emph{combination} is not atomic as a unit.
+\end{ppdefn}
+
+\begin{ppkey}
+\\Every data race is an atomicity violation, but not all atomicity violations are data races.
+\end{ppkey}
+
+\paragraph{Why Data Race $\Rightarrow$ Atomicity Violation}
+
+A data race, by definition, involves unsynchronized conflicting accesses. This means the program cannot provide any guarantee about the ordering or visibility of these accesses. The intended atomic behavior (e.g., ``read old value, compute new value, write new value'' as one unit) is violated because intermediate states can be observed. Hence, every data race is an atomicity violation.
+
+\paragraph{Why Atomicity Violation $\not\Rightarrow$ Data Race}
+
+An atomicity violation is a higher-level logical error: a multi-step operation that should appear atomic does not, even if each individual step is properly synchronized. The following example demonstrates this.
+
+\subsection{Atomicity Violation Without a Data Race}
+
+\begin{ppexample}
+\\The following example is \emph{data-race-free} (every access to the shared variable is protected by the same lock), yet it can still exhibit an \emph{atomicity violation} because a multi-step logical operation is split across separate critical sections.
+\end{ppexample}
+
+\paragraph{Intended High-Level Operation}
+
+The programmer intends: ``If \texttt{x} is 0, set it to 1'' as one indivisible action.
+
+\begin{ppprogram}{Race-free but not atomic}{prog:atomicity-violation}
+\begin{lstlisting}[language=C]
+int x = 0;
+omp_lock_t L;
+
+void try_set_x_to_1(void) {
+  int seen;
+
+  omp_set_lock(&L);
+  seen = x;             
+  omp_unset_lock(&L);
+
+  if (seen == 0) {
+    omp_set_lock(&L);
+    x = 1;              
+    omp_unset_lock(&L);
+  }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\paragraph{Why There Is No Data Race}
+
+\begin{ppanalysis}
+\begin{itemize}
+    \item All reads and writes of \texttt{x} occur while holding the lock \texttt{L}.
+    \item There are no unsynchronized conflicting accesses.
+    \item By definition, the code is data-race-free.
+\end{itemize}
+\end{ppanalysis}
+
+\paragraph{Why There Is an Atomicity Violation}
+
+The logical operation (``check if zero and set to one'') is split into two separate critical sections. An interleaving like the following is possible:
+
+\begin{center}
+\begin{tabular}{ll}
+\textbf{Thread $T_1$} & \textbf{Thread $T_2$} \\
+\hline
+locks, reads $x=0$, unlocks & \\
+& locks, reads $x=0$, unlocks \\
+locks, writes $x=1$, unlocks & \\
+& locks, writes $x=1$, unlocks \\
+\end{tabular}
+\end{center}
+
+\begin{ppanalysis}
+\begin{itemize}
+    \item Both $T_1$ and $T_2$ observe $x=0$.
+    \item Both proceed to write $x=1$.
+    \item The intended behavior: only \emph{one} thread should see $x=0$ and successfully set $x=1$.
+    \item Actual behavior: both threads perform the write, violating the logical atomicity.
+    \item This is an atomicity violation caused by interleaving between the sub-operations, \emph{not} by a data race.
+\end{itemize}
+\end{ppanalysis}
+
+\begin{pppitfall}
+\\Even if every individual memory access is properly synchronized (no data races), the \emph{logical combination} of multiple accesses may not be atomic. To achieve atomicity for multi-step operations, all involved sub-operations must be protected by the \emph{same} critical section without releasing the lock in between.
+\end{pppitfall}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+\section{The \texttt{critical} Directive}
+\label{sec:critical-directive}
+\index{critical directive@\texttt{critical} directive}
+
+The \texttt{\#pragma omp critical} directive provides a high-level mechanism for mutual exclusion without requiring explicit lock management. It defines a \emph{mutually exclusive} region of code that at most one thread can execute at a time.
+
+\subsection{Syntax and Semantics}
+
+The basic syntax is:
+
+\begin{lstlisting}[language=C]
+#pragma omp critical [(name)]
+{
+  // critical section code
+}
+\end{lstlisting}
+
+\begin{ppdefn}
+\ppterm{\\Critical Section}\index{critical section}: A code region protected by \texttt{\#pragma omp critical}. The OpenMP runtime ensures that at most one thread at a time executes the enclosed block for a given critical section name. This provides mutual exclusion without explicit lock variables.
+\end{ppdefn}
+
+\begin{ppnote}
+\textbf{\\Key Properties of \texttt{critical}:}
+\begin{itemize}
+    \item The optional \texttt{name} parameter identifies the critical section.
+    \item Multiple critical sections with the \emph{same name} are mutually exclusive with respect to each other.
+    \item Critical sections with \emph{different names} can execute concurrently.
+    \item If no name is provided, all unnamed critical sections in the program share one global lock.
+    \item Implicit barrier: none (threads do not wait unless the critical section is the last construct in a parallel region).
+\end{itemize}
+\end{ppnote}
+
+\subsection{Example: Parallel Array Summation with \texttt{critical}}
+
+\begin{ppexample}
+\\Consider computing the sum of array elements in parallel. Each thread computes a partial sum over its assigned chunk, then contributes this partial sum to a global total. The update to the global sum requires mutual exclusion to prevent lost updates.
+\end{ppexample}
+
+\begin{center}
+    \includegraphics[width=0.75\textwidth]{media/critical_section.jpeg}
+    \captionof{figure}{Critical section: Only one thread can execute the critical section at a time.}
+    \label{fig:critical-section}
+\end{center}
+
+\begin{ppprogram}{Parallel array sum with critical section}{prog:sum-critical}
+\begin{lstlisting}[language=C]
+void parallel_sum_critical(int *a, int n, int *result) {
+  int sum = 0;
+  int tid, i;
+  int sumLocal;
+  
+#pragma omp parallel shared(n, a, sum) private(tid, i, sumLocal)
+  {
+    tid = omp_get_thread_num();
+    sumLocal = 0;
+    
+#pragma omp for
+    for(i = 0; i < n; i++)
+      sumLocal += a[i];
+    
+#pragma omp critical(update_sum)
+    {
+      sum += sumLocal;
+    }
+  }
+  
+  *result = sum;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}
+\textbf{\\Implementation Details:}
+\begin{itemize}
+    \item \textbf{Shared variables:} \texttt{a} (array), \texttt{n} (size), \texttt{sum} (global accumulator).
+    \item \textbf{Private variables:} \texttt{tid} (thread ID), \texttt{i} (loop index), \texttt{sumLocal} (thread-local partial sum).
+    \item \textbf{Parallel work:} Each thread computes \texttt{sumLocal} independently (no contention).
+    \item \textbf{Critical section:} Named \texttt{update\_sum}, ensures only one thread at a time updates the global \texttt{sum}.
+    \item \textbf{Performance:} Synchronization overhead is $O(T)$ (one critical section per thread), not $O(n)$ (per element).
+\end{itemize}
+\end{ppnote}
+
+
+
+
+
+
+
+
+
+
+
+
+\section{The \texttt{atomic} Directive}
+\label{sec:atomic-directive}
+\index{atomic directive@\texttt{atomic} directive}
+
+The \texttt{\#pragma omp atomic} directive provides fine-grained atomicity for specific memory operations, leveraging hardware support for efficiency.
+
+\subsection{Syntax and Semantics}
+
+The basic syntax is:
+
+\begin{lstlisting}[language=C]
+#pragma omp atomic [clause]
+expression-stmt
+\end{lstlisting}
+
+\begin{ppdefn}
+\ppterm{\\Atomic Operation}\index{atomic operation}: A single memory operation (read, write, update, or capture) that executes as an indivisible unit with respect to other atomic operations on the same memory location. The directive is restricted to specific supported forms, typically simple read--modify--write operations on scalar variables.
+\end{ppdefn}
+
+\begin{ppnote}
+\textbf{\\Supported Atomic Clauses:}
+\begin{itemize}
+    \item \texttt{read}: Atomic read from a memory location.
+    \item \texttt{write}: Atomic write to a memory location.
+    \item \texttt{update}: Atomic read--modify--write (default if no clause is specified).
+    \item \texttt{capture}: Atomic update with capture of old or new value.
+\end{itemize}
+Common update forms: \texttt{x++}, \texttt{x += expr}, \texttt{x = x + expr}, etc.
+\end{ppnote}
+
+\begin{pppitfall}
+\\The \texttt{atomic} directive applies only to the \emph{single statement} immediately following it. It cannot protect a multi-statement block. For multi-statement critical sections, use \texttt{\#pragma omp critical} or explicit locks.
+\end{pppitfall}
+
+\subsection{Example: Parallel Array Summation with \texttt{atomic}}
+
+\begin{ppprogram}{Parallel array sum with atomic update}{prog:sum-atomic}
+\begin{lstlisting}[language=C]
+void parallel_sum_atomic(int *a, int n, int *result) {
+  int sum = 0;
+  int tid, i;
+  int sumLocal;
+  
+#pragma omp parallel shared(n, a, sum) private(tid, i, sumLocal)
+  {
+    tid = omp_get_thread_num();
+    sumLocal = 0;
+    
+#pragma omp for
+    for(i = 0; i < n; i++)
+      sumLocal += a[i];
+    
+#pragma omp atomic
+    sum += sumLocal;
+  }
+  
+  *result = sum;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}
+\textbf{\\Comparison with Program~\ref{prog:sum-critical}:}
+\begin{itemize}
+    \item Implementation is nearly identical to the \texttt{critical} version.
+    \item Key difference: \texttt{\#pragma omp atomic} replaces \texttt{\#pragma omp critical}.
+    \item The atomic directive applies only to the single statement \texttt{sum += sumLocal}.
+    \item For this simple single-variable update, \texttt{atomic} typically outperforms \texttt{critical}.
+\end{itemize}
+\end{ppnote}
+
+
+
+
+
+
+
+
+
+
+
+
+
+\section{Performance Comparison: \texttt{atomic} vs \texttt{critical}}
+\label{sec:performance-comparison}
+
+Understanding when to use \texttt{atomic} versus \texttt{critical} requires analyzing both correctness requirements and performance implications.
+
+\subsection{Hardware Support: Why \texttt{atomic} Is Faster}
+
+\begin{ppkey}
+\\For simple single-location updates, \texttt{\#pragma omp atomic} typically outperforms \texttt{\#pragma omp critical} due to direct hardware support.
+\end{ppkey}
+
+\paragraph{Implementation Differences}
+
+\begin{itemize}
+\item \textbf{ISA-Level Support (\texttt{atomic}):} For simple read--modify--write operations, \texttt{\#pragma omp atomic} compiles to a dedicated hardware atomic instruction. These instructions are executed directly by the memory controller as indivisible operations.
+
+\item \textbf{Software Lock Management (\texttt{critical}):} The \texttt{\#pragma omp critical} directive must use a general mutual-exclusion mechanism (typically a mutex or spinlock). This involves:
+\begin{itemize}
+    \item Software-level bookkeeping to track lock ownership
+    \item Maintaining a queue of waiting threads
+    \item Multiple memory barriers and synchronization instructions
+    \item Even with no contention, lock acquisition/release overhead exceeds a single atomic instruction
+\end{itemize}
+\end{itemize}
+
+\subsection{When to Use Each Construct}
+
+\begin{ppkey}
+\textbf{\\Decision Criteria:}
+\begin{itemize}
+    \item Use \texttt{atomic} when: The critical section consists of a \emph{single} supported update to \emph{one} memory location.
+    \item Use \texttt{critical} when: The critical section contains \emph{multiple statements}, updates \emph{multiple variables}, or requires maintaining relationships between variables.
+\end{itemize}
+\end{ppkey}
+
+\begin{ppquestion}
+\textbf{\\Can \texttt{atomic} always replace \texttt{critical} for single-statement updates?}
+
+\textbf{Answer:} Almost, but not quite. While \texttt{atomic} works for most single-statement updates, it is restricted to \emph{specific supported forms}. Complex expressions or operations not directly mappable to hardware atomic instructions may require \texttt{critical} even if they appear as a single statement.
+\end{ppquestion}
+
+\subsection{Common Pitfall: Atomics Inside Tight Loops}
+
+\begin{pppitfall}
+\\Placing atomic operations inside tight loops eliminates most parallelism benefits through excessive contention, effectively serializing the computation.
+\end{pppitfall}
+
+\begin{ppprogram}{Naive atomic summation (poor performance)}{prog:sum-atomic-naive}
+\begin{lstlisting}[language=C]
+void parallel_sum_atomic_naive(int *a, int n, int *result) {
+  int sum = 0;
+  int i;
+  
+#pragma omp parallel for shared(n, a, sum)
+  for(i = 0; i < n; i++) {
+#pragma omp atomic
+    sum += a[i];
+  }
+  
+  *result = sum;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppanalysis}
+\begin{itemize}
+    \item \textbf{Atomic operations executed:} $n$ (one per array element).
+    \item \textbf{Contention level:} Extreme---all threads contend for the same memory location on every iteration.
+    \item \textbf{Effect:} Threads are effectively serialized by the atomic updates, preventing parallel progress.
+    \item \textbf{Comparison with Program~\ref{prog:sum-atomic}:}
+    \begin{itemize}
+        \item Program~\ref{prog:sum-atomic}: $T$ atomic operations (one per thread).
+        \item Program~\ref{prog:sum-atomic-naive}: $n$ atomic operations (one per element).
+        \item Speedup ratio: Program~\ref{prog:sum-atomic} is approximately $n/T$ times faster with proper accumulation.
+    \end{itemize}
+\end{itemize}
+\end{ppanalysis}
+
+\begin{ppkey}
+\\Best Practice: Accumulate partial results in thread-local (private) variables, then combine them using a single atomic or critical section operation per thread. This minimizes synchronization overhead and maximizes parallel work.
+\end{ppkey}
+
+\subsection{Summary of Trade-offs}
+
+\begin{center}
+\begin{tabular}{lcc}
+\hline
+\textbf{Aspect} & \texttt{atomic} & \texttt{critical} \\
+\hline
+Overhead (single op) & Low (hardware) & Higher (software lock) \\
+Scope & Single statement only & Arbitrary block \\
+Multi-variable ops & Not supported & Supported \\
+Fine-grained control & Limited & Full \\
+Typical use case & Simple RMW updates & Complex critical sections \\
+\hline
+\end{tabular}
+\end{center}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+\section{Exercises}
+
+These exercises emphasize deep reasoning about atomicity, mutual exclusion, race-freedom, and performance implications of synchronization constructs discussed in this lecture.
+
+\subsection{Atomicity and Observability}
+
+\begin{ppexercises}
+
+\begin{ppexercise}
+\textbf{Observational Atomicity.} Consider the following code executed by Thread T1:
+\begin{lstlisting}[language=C]
+#pragma omp critical
+{
+  x = 1;
+  y = 1;
+}
+\end{lstlisting}
+Thread T2 executes concurrently:
+\begin{lstlisting}[language=C]
+r1 = x;
+r2 = y;
+\end{lstlisting}
+\begin{enumerate}[label=(\alph*)]
+\item Is this program race-free?
+
+\textbf{Solution:} Even though Thread T1 places the updates to x and y inside a \ppinline{\#pragma omp critical} block, this only prevents other threads from entering a critical section at the same time. Because Thread T2 is not using a critical section (or any other synchronization primitive), it ignores the lock held by T1. It can read the shared memory at any time, including the moment strictly between the two assignment statements in T1.
+
+\item Show that the execution is not atomic with respect to the pair $(x,y)$.
+
+\textbf{Solution:} Atomicity requires that an operation appears as a single indivisible step. Because T2 does not follow the same locking discipline, it can interleave its reads between the two separate write operations inside T1's critical section, thereby observing an intermediate state.
+
+\item Characterize the set of values $(r1, r2)$ that T2 may observe.
+
+\textbf{Solution:} T2 may observe:
+\begin{itemize}
+\item $(0, 0)$: T2 runs entirely before T1.
+\item $(1, 1)$: T2 runs entirely after T1.
+\item $(1, 0)$: T2 reads x after T1 sets it to 1, but reads y before T1 sets it to 1.
+\end{itemize}
+\end{enumerate}
+\end{ppexercise}
+
+\begin{ppexercise}
+\textbf{Atomic Does Not Mean Isolated.} Suppose multiple threads execute the following code concurrently:
+\begin{lstlisting}[language=C]
+#pragma omp atomic
+counter += 1;
+\end{lstlisting}
+\begin{enumerate}[label=(\alph*)]
+\item Formally explain why this operation is atomic.
+
+\textbf{Solution:} This is atomic because the OpenMP \ppinline{atomic} directive leverages hardware-level Read-Modify-Write (RMW) instructions (such as a Fetch-and-Add). These instructions are executed as a single indivisible cycle by the memory controller.
+
+\item Explain why replacing \ppinline{atomic} with \ppinline{critical} changes the execution guarantees but not the final result.
+
+\textbf{Solution:} \ppinline{critical} provides software-level mutual exclusion, serializing the entire execution of the block. Both constructs prevent ``lost updates'' during concurrent access, so the final count is the same, but \ppinline{atomic} is generally faster due to lower overhead.
+\end{enumerate}
+\end{ppexercise}
+
+\end{ppexercises}
+
+\subsection{Data Races vs Atomicity Violations}
+
+\begin{ppexercises}
+
+\begin{ppexercise}
+\textbf{Atomicity Violation Without Data Race.} Consider the following code:
+\begin{lstlisting}[language=C]
+#pragma omp parallel
+{
+  #pragma omp critical
+  {
+    x = x + 1;
+  }
+
+  #pragma omp critical
+  {
+    y = x;
+  }
+}
+\end{lstlisting}
+\begin{enumerate}[label=(\alph*)]
+\item Is the program race-free?
+
+\textbf{Solution:} The program is race-free because every access to shared variables $x$ and $y$ is wrapped in a \ppinline{critical} section. In OpenMP, all \ppinline{\#pragma omp critical} directives that do not have a specific name are treated as using the same global lock.
+
+\item Show that the program can still exhibit an atomicity violation.
+
+\textbf{Solution:} OpenMP guarantees that no two threads execute the critical blocks at the same time, but it does not guarantee that a single thread will execute both blocks back-to-back without interruption.
+
+\end{enumerate}
+\end{ppexercise}
+
+\end{ppexercises}
+
+\subsection{Performance Reasoning}
+
+\begin{ppexercises}
+
+\begin{ppexercise}
+\textbf{Quantifying Synchronization Cost.} Assume an array of size $n$ and $T$ threads.
+\begin{enumerate}[label=(\alph*)]
+\item For the naive atomic summation inside a loop (Program~\ref{prog:sum-atomic-naive}), estimate the number of atomic operations executed.
+
+\textbf{Solution:} There are $n$ atomic operations executed (one per element).
+
+\item For the optimized version using local sums and one atomic update per thread (Program~\ref{prog:sum-atomic}), estimate the number of atomic operations.
+
+\textbf{Solution:} There are $T$ atomic operations executed (one per thread at the end of its local accumulation).
+
+\item Explain why the asymptotic performance differs even though both implementations are correct.
+
+\textbf{Solution:} In the naive version, threads are constantly contending for a single shared memory location, causing serialization. In the optimized version, threads work in parallel on private memory for the bulk of the time, scaling much better with $T$.
+\end{enumerate}
+\end{ppexercise}
+
+\begin{ppexercise}
+\textbf{Serialization vs Parallelism.} Consider the following two implementations:
+
+\textbf{Version A:}
+\begin{lstlisting}[language=C]
+#pragma omp parallel for
+for(int i = 0; i < n; i++) {
+  #pragma omp atomic
+  sum += a[i];
+}
+\end{lstlisting}
+
+\textbf{Version B:}
+\begin{lstlisting}[language=C]
+#pragma omp parallel
+{
+  int local = 0;
+  #pragma omp for
+  for(int i = 0; i < n; i++)
+    local += a[i];
+
+  #pragma omp atomic
+  sum += local;
+}
+\end{lstlisting}
+\begin{enumerate}[label=(\alph*)]
+\item Prove that both versions are race-free.
+
+\textbf{Solution:} Both use \ppinline{atomic} for all updates to the shared variable \ppinline{sum}, satisfying the requirement for synchronized access to shared data.
+
+\item Explain why Version A is effectively serialized.
+
+\textbf{Solution:} It is serialized because the hardware must lock the same cache line for the shared variable \ppinline{sum} for every single iteration, preventing any real parallel progress.
+
+\item Argue why Version B scales better with increasing $T$.
+
+\textbf{Solution:} Threads perform the majority of their work independently on their own stacks (private memory) without contention, only synchronizing once at the very end.
+\end{enumerate}
+\end{ppexercise}
+
+\end{ppexercises}
+
+\subsection{Synchronization Design}
+
+\begin{ppexercises}
+
+\begin{ppexercise}
+\textbf{Choosing the Weakest Correct Primitive.} For each scenario below, choose the \emph{weakest} synchronization mechanism that ensures correctness and justify your choice.
+\begin{enumerate}[label=(\alph*)]
+\item Incrementing a shared counter.
+
+\textbf{Solution:} \ppinline{atomic}. This is a basic Read-Modify-Write operation supported by most hardware ISAs.
+
+\item Adding a thread-local partial sum to a global sum.
+
+\textbf{Solution:} \ppinline{atomic}. This fits the single-statement scalar update restriction.
+
+\item Updating two related shared variables that must be observed consistently.
+
+\textbf{Solution:} \ppinline{critical}. Both variables must be updated together to prevent intermediate state observation, requiring a multi-statement lock.
+
+\item Protecting a multi-statement update that cannot be expressed as a single RMW operation.
+
+\textbf{Solution:} \ppinline{critical}. \ppinline{atomic} is restricted to specific single-statement forms.
+\end{enumerate}
+\end{ppexercise}
+
+\begin{ppexercise}
+\textbf{Correctness vs Performance Trade-off.} Explain why the following statement is false:
+\begin{quote}
+``If a program is race-free, then replacing \ppinline{critical} with \ppinline{atomic} wherever possible always improves performance.''
+\end{quote}
+Give a counterexample using only constructs discussed in this lecture.
+
+\textbf{Solution:} While \ppinline{atomic} has lower individual overhead, using multiple \ppinline{atomic} instructions for related variables can be slower than a single \ppinline{critical} block.
+
+\textbf{Counterexample:} If you need to update ten shared variables, using ten separate \ppinline{atomic} instructions requires ten hardware-level synchronizations. Enclosing all ten updates in a single \ppinline{critical} section requires only one software lock acquisition and release, which often has lower total overhead in low-contention scenarios.
+\end{ppexercise}
+
+\end{ppexercises}
+
+
+
+
+
+
+
+
+
+
+
+\section*{References}
+\addcontentsline{toc}{section}{References}
+
+See the OpenMP Specification~\cite{openmp-spec} for authoritative documentation on critical sections, atomic operations, and memory consistency. For comprehensive parallel programming concepts, refer to Herlihy and Shavit~\cite{herlihy-shavit} and Chapman et al.~\cite{chapman-openmp}.
