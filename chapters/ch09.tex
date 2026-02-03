@@ -1,0 +1,257 @@
+
+\chapter{Linearizability and Sequential Consistency}
+
+\section{Learning Outcomes}
+
+This lecture covers the notion of correctness in concurrent programs and
+explains why correctness cannot be defined independently of the underlying
+memory consistency model. It introduces \ppterm{linearizability} and
+\ppterm{sequential consistency} as formal correctness conditions for concurrent
+objects and discusses how these models are used to reason about the behavior of
+multi-threaded executions.
+
+The lecture explains how to analyze non-trivial concurrent executions using
+invocation events, response events, and linearization points, and highlights the
+key conceptual differences between linearizability and sequential consistency.
+In particular, it discusses the role of real-time ordering in linearizability
+and explains why sequential consistency does not impose such constraints.
+\section{Motivation: Correctness in Concurrent Programs}
+
+In sequential programs, correctness is usually defined with respect to a simple
+execution model in which instructions execute in program order and memory
+operations take effect immediately. In contrast, concurrent programs execute on
+systems where multiple threads run simultaneously and observe memory operations
+at different times.
+
+Modern parallel systems consist of several layers that may reorder or delay
+memory operations. Compilers reorder instructions for optimization, processors
+execute instructions out of order, and cache hierarchies delay the visibility of
+writes across cores. As a result, intuitive reasoning based on source code order
+is unreliable. This motivates the need for formal correctness conditions that
+define which behaviors are allowed and which are forbidden.
+
+\section{Linearizability}
+
+\ppterm{Linearizability} is a strong correctness condition for concurrent
+objects, introduced by Herlihy and Wing. Informally, linearizability requires
+that each operation appear to take effect instantaneously at some point between
+its invocation and its response. This creates the illusion that all operations
+are atomic, even though they may be implemented using multiple instructions.
+
+A crucial requirement of linearizability is preservation of real-time order. If
+one operation completes before another begins, then the first must appear
+before the second in any equivalent sequential execution. This makes
+linearizability intuitive and suitable as a specification-level correctness
+condition.
+
+\subsection{Linearization Points}
+
+To reason about linearizability, each operation is associated with a
+\ppterm{linearization point}. This is a conceptual instant that lies between the
+operation’s invocation and response. Although implementations may contain many
+instructions, linearizability allows us to reason as if the operation took
+effect at that single instant.
+
+\begin{pppitfall}
+A common mistake is to assume that the linearization point must correspond to a
+specific instruction, such as a lock acquisition or release. In reality, the
+linearization point is a logical construct and may not correspond to any single
+instruction in the code.
+\end{pppitfall}
+
+\section{ Example 1: Linearizable Register Execution}
+
+Consider a shared register with initial value $0$. Thread $T_a$ performs
+\texttt{Write(5)} and later performs \texttt{Read()}. Thread $T_b$ performs
+\texttt{Read()} and later performs \texttt{Write(2)}. Assume that these
+operations do not overlap in time.
+
+Because the operations are non-overlapping, real-time order is well-defined.
+The read performed by $T_b$ must observe the value written by
+\texttt{Write(5)}, and the read performed by $T_a$ must observe the value
+written by \texttt{Write(2)}. An equivalent sequential execution exists that
+respects both real-time order and register semantics, and hence the execution
+is linearizable.
+
+\section{ Example 2: Non-Linearizable Register Execution}
+
+Now consider a more subtle case. Thread $T_1$ performs \texttt{Write(1)}, thread
+$T_2$ performs \texttt{Read()}, and thread $T_3$ performs \texttt{Write(2)}.
+All three operations overlap in time, and the read returns $0$.
+
+At first glance, one might assume that because all operations overlap, any
+outcome is allowed. This intuition is incorrect. To justify the read returning
+$0$, its linearization point would have to occur before the linearization points
+of both writes. However, the invocation of \texttt{Write(1)} occurs before the
+invocation of the read, making such a placement impossible. Therefore, the
+execution is not linearizable.
+
+\section{Formal View of Linearizability}
+
+Formally, a \ppterm{history} is a set of invocation and response events, partially
+ordered by time. A history is linearizable if it can be extended to a complete
+history that is equivalent to a legal sequential execution while preserving
+real-time order.
+
+Although the definition is concise, checking linearizability is computationally
+difficult. As discussed in HS, verifying linearizability of a single execution
+is NP-complete, and reasoning about general implementations is undecidable.
+Consequently, linearizability is primarily a reasoning framework rather than a
+property verified exhaustively in practice.
+
+\section{Composability of Linearizability}
+
+One of the most important properties of linearizability is that it is
+\ppterm{composable}. If each concurrent object in a system is linearizable, then
+the entire system composed of those objects is also linearizable. This enables
+modular reasoning and is a major reason why linearizability is widely used in
+concurrent library design.
+
+\section{Sequential Consistency}
+
+\ppterm{Sequential consistency}, introduced by Lamport, is a weaker correctness
+condition. An execution is sequentially consistent if the result is the same as
+if all operations were executed in some sequential order, and the operations of
+each thread appear in that order as specified by its program.
+
+Unlike linearizability, sequential consistency does not impose real-time
+constraints. Operations that overlap in time may be reordered arbitrarily, as
+long as per-thread program order is preserved.
+
+\section{Example 3: Sequentially Consistent but Not Linearizable}
+
+Consider a queue accessed by two threads. Thread $T_a$ enqueues $X$ and later
+dequeues, obtaining $Y$. Thread $T_b$ enqueues $Y$ and later dequeues, obtaining
+$X$. Although this behavior cannot be explained by any real-time-respecting
+sequential execution, it can be explained by reordering the enqueue operations
+while preserving per-thread order. Thus, the execution is sequentially
+consistent but not linearizable.
+
+\section{Why Sequential Consistency Is Not Composable}
+
+Sequential consistency does not have the composability property. Even if each
+object behaves sequentially consistently in isolation, their composition may
+introduce cyclic ordering constraints that cannot be resolved into a single
+sequential execution. This makes sequential consistency unsuitable as a
+specification-level correctness condition for complex systems.
+
+\section{Hardware Effects and Synchronization}
+
+Modern processors do not provide either linearizability or sequential
+consistency by default. Instruction reordering, store buffers, and cache
+coherence delays allow memory operations to be observed out of order by other
+threads. To regain correctness guarantees, programmers must use synchronization
+mechanisms such as locks, atomic operations, and memory barriers.
+
+\section{Key Takeaways}
+
+\begin{itemize}
+  \item Correctness in concurrent programs depends on the memory consistency model.
+  \item Linearizability provides atomicity and real-time order guarantees.
+  \item Linearization points are logical, not necessarily physical instructions.
+  \item Overlapping operations can still violate linearizability.
+  \item Linearizability is composable.
+  \item Sequential consistency preserves program order but ignores real time.
+  \item Sequential consistency is not composable.
+  \item Synchronization is required on real hardware.
+\end{itemize}
+
+\section{Exercises}
+
+\subsection*{Problem 1 }
+
+Consider a shared atomic register with initial value $0$. The following events
+occur in a concurrent execution:
+
+\begin{itemize}
+  \item Thread $T_1$ invokes \texttt{Write(1)} at time $t_1$ and returns at $t_4$.
+  \item Thread $T_2$ invokes \texttt{Read()} at time $t_2$ and returns value $0$ at $t_5$.
+  \item Thread $T_3$ invokes \texttt{Write(2)} at time $t_3$ and returns at $t_6$.
+\end{itemize}
+
+The times satisfy $t_1 < t_2 < t_3 < t_4 < t_5 < t_6$, so all three operations
+overlap in time. Determine whether this execution is linearizable. 
+
+\subsection*{Solution}
+
+For the read to return $0$, its linearization point must occur before the
+linearization points of both writes. However, the invocation of
+\texttt{Write(1)} occurs before the invocation of the read, so the read’s
+linearization point cannot precede the invocation of \texttt{Write(1)}. Any
+placement of the read’s linearization point within its invocation–response
+interval necessarily occurs after the invocation of \texttt{Write(1)}.
+
+This leads to a contradiction: the register semantics require that the read
+observe the most recent preceding write, which would be \texttt{Write(1)}.
+Therefore, no valid assignment of linearization points exists that satisfies
+both real-time constraints and register semantics. The execution is not
+linearizable.
+
+
+
+\subsection*{Problem 2 }
+
+Consider a FIFO queue initially empty. Two threads execute the following
+operations, all of which overlap in time:
+
+\begin{itemize}
+  \item Thread $T_a$: \texttt{Enq(X)} followed by \texttt{Deq()} returning $Y$.
+  \item Thread $T_b$: \texttt{Enq(Y)} followed by \texttt{Deq()} returning $X$.
+\end{itemize}
+
+\begin{enumerate}
+  \item Construct a sequential history that explains this execution.
+  \item Prove that no sequential history respecting real-time order can explain
+        this execution.
+\end{enumerate}
+
+\subsection*{Solution}
+
+A sequential history that explains the execution is:
+\[
+\texttt{Enq(Y)} \;\rightarrow\; \texttt{Enq(X)} \;\rightarrow\; \texttt{Deq()} = Y
+\;\rightarrow\; \texttt{Deq()} = X
+\]
+This history preserves FIFO order and respects the program order of each
+thread, and therefore the execution is sequentially consistent.
+
+However, any sequential history that respects real-time order would have to
+place \texttt{Enq(X)} before \texttt{Enq(Y)}, since \texttt{Enq(X)} begins
+earlier in real time. In that case, the first dequeue must return $X$, which
+contradicts the observed result. Hence, no real-time-respecting sequential
+history exists, and the execution is not linearizable.
+
+
+\subsection*{Problem 3 }
+
+Suppose a system consists of two concurrent objects $A$ and $B$. Each object is
+sequentially consistent when considered in isolation. Explain why the system
+formed by composing $A$ and $B$ need not be sequentially consistent. Your
+explanation should explicitly identify the role of cyclic ordering constraints.
+
+\subsection*{Solution}
+
+Sequential consistency requires the existence of a single total order of all
+operations that preserves per-thread program order. When objects are considered
+in isolation, each may admit a different total order that satisfies this
+requirement. However, when composing objects, these independently chosen orders
+may impose conflicting constraints.
+
+In particular, operations on $A$ may require that event $e_1$ precede $e_2$,
+while operations on $B$ require that $e_2$ precede $e_1$. This creates a cycle in
+the global precedence graph, making it impossible to construct a single total
+order that satisfies all constraints. As a result, the composed system may fail
+to be sequentially consistent even though each object is sequentially
+consistent in isolation.
+
+\subsection*{Problem 4} Explain how store buffers can cause a program that appears sequentially consistent to produce unexpected results. \subsection*{Solution} Store buffers allow writes to be delayed and observed out of order by other threads. Without memory fences or synchronization, reads may observe stale values even when program order suggests otherwise.
+
+\section{References}
+
+
+Peter S. Pacheco (PP): An Introduction to Parallel Programming.\\
+Lecture Notes: \emph{Introduction to Parallel Programming}.\\
+
+Transcribed by Deeksha Manukonda(2022CS11606)
+
+
