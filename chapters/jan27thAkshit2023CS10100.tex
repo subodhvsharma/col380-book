@@ -1,0 +1,405 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    citecolor=blue,
+    urlcolor=blue
+}
+
+\title{Linearization and Correctness in Concurrent Programs}
+\author{Transcripts 27th Jan- Submitted by Akshit Abhinav Kujur(2023CS10100)}
+\date{}
+
+\begin{document}
+\maketitle
+
+% --------------------------------------------------
+\section{Introduction and Motivation}
+% --------------------------------------------------
+
+In concurrent programs, multiple threads operate on shared objects at the same time.
+Instructions from different threads interleave in complex ways, making it difficult to
+reason about correctness by simply reading code.
+
+\textbf{Linearization (or linearizability)} is a correctness condition that allows us to
+reason about concurrent executions by pretending that, although operations take place
+over intervals of time, each operation appears to take effect at a single instantaneous
+point in time called its \emph{linearization point}.
+
+The key idea is:
+\begin{quote}
+Even though operations overlap in real execution, they should appear as if they occurred
+atomically in some sequential order that respects real time.
+\end{quote}
+
+These notes explain:
+\begin{itemize}
+    \item What linearization means
+    \item How to check whether a linearization is valid
+    \item Why the analysis can become complex
+    \item Why linearizability is composable
+    \item How linearizability differs from sequential consistency
+\end{itemize}
+
+% --------------------------------------------------
+\section{Memory Consistency Models and Correctness}
+% --------------------------------------------------
+
+The correctness of a concurrent program is always defined \emph{with respect to a memory
+consistency model}. A memory model specifies the contract between the programmer, the
+compiler, and the hardware regarding how memory operations may be observed.
+
+Only under a given memory model can we meaningfully ask whether a concurrent execution
+is correct. Linearizability is one such model that provides a strong foundation for
+reasoning about correctness of shared objects.
+
+% --------------------------------------------------
+\section{What is Linearization?}
+% --------------------------------------------------
+
+Linearization is a way to argue about the correctness of concurrent operations on a shared
+object.
+
+Although an operation executes over a time interval (from invocation to response),
+we pretend that it takes effect instantaneously at some point within that interval.
+This point is called the \textbf{linearization point}.
+
+\subsection{Operations and Time}
+
+Each operation has:
+\begin{itemize}
+    \item an \textbf{invocation} event (call)
+    \item a \textbf{response} event (return)
+\end{itemize}
+
+We write:
+\[
+A.\text{invocation}, \quad A.\text{response}
+\]
+
+% --------------------------------------------------
+\subsection{Three Conditions for Linearizability}
+% --------------------------------------------------
+
+An execution is linearizable if and only if there exists a sequential ordering of
+operations such that:
+\begin{enumerate}
+    \item \textbf{Single-point effect:} Each operation appears to take effect at a single
+    instant between its invocation and response.
+    \item \textbf{Real-time order preservation:} If one operation completes before another
+    begins, it must appear earlier in the sequence.
+    \item \textbf{Sequential specification compliance:} The resulting sequence satisfies
+    the object’s sequential specification.
+\end{enumerate}
+
+% --------------------------------------------------
+\section{Real-Time Ordering Rules}
+% --------------------------------------------------
+
+To check whether a linearization is valid, we use the following rules.
+
+\subsection{Rule 1: Non-overlapping Operations}
+
+If operation $A$ finishes before operation $B$ starts, then $A$ must appear before $B$
+in the linear order:
+\[
+A.\text{response} < B.\text{invocation} \;\Rightarrow\; A \prec B
+\]
+
+This rule captures \textbf{real (wall-clock) time}.
+
+\subsection{Rule 2: Overlapping Operations}
+
+If two operations overlap in time, then either order is allowed in the linearization:
+\[
+A \text{ overlaps with } B \;\Rightarrow\; A \prec B \text{ or } B \prec A
+\]
+
+\subsection{Rule 3: Total Order Requirement}
+
+A valid linearization must:
+\begin{itemize}
+    \item Extend the real-time partial order
+    \item Totally order all operations
+\end{itemize}
+
+% --------------------------------------------------
+\section{How Do You Check If a Linearization Is Valid?}
+% --------------------------------------------------
+
+The procedure is conceptually simple:
+\begin{enumerate}
+    \item Identify invocation and response times for all operations
+    \item Construct the real-time partial order
+    \item Pick a total order that respects this partial order
+    \item Check whether the object’s sequential specification is satisfied
+\end{enumerate}
+
+\textbf{Important note:}  
+This involves case analysis. If many operations overlap, the number of possible orders
+can be exponential in the number of operations.
+
+\paragraph{Computational Complexity.}
+Even for a single finite execution, checking linearizability can require exponential
+case analysis. For programs with unbounded state spaces, the problem becomes undecidable.
+
+% --------------------------------------------------
+\section{Examples}
+% --------------------------------------------------
+
+\subsection{Example 1: Valid Linearization}
+
+Consider a concurrent stack.
+
+\begin{itemize}
+    \item Thread $T_1$: \texttt{push(1)} from time $[1,3]$
+    \item Thread $T_2$: \texttt{push(2)} from time $[2,4]$
+    \item Thread $T_3$: \texttt{pop()} from time $[5,6]$
+\end{itemize}
+
+Observations:
+\begin{itemize}
+    \item \texttt{push(1)} and \texttt{push(2)} overlap
+    \item Both complete before \texttt{pop()} starts
+\end{itemize}
+
+A valid linearization:
+\[
+\texttt{push(1)} \prec \texttt{push(2)} \prec \texttt{pop()}
+\]
+
+The \texttt{pop()} returns 2, which is consistent with stack semantics.
+
+\subsection{Example 2: Invalid Linearization}
+
+Same operations, but suppose we try:
+\[
+\texttt{pop()} \prec \texttt{push(1)} \prec \texttt{push(2)}
+\]
+
+This is invalid because:
+\begin{itemize}
+    \item \texttt{pop()} starts after both pushes complete
+    \item Real-time order is violated
+\end{itemize}
+
+\subsection{Example 3: Overlapping Reads and Writes}
+
+Let:
+\begin{itemize}
+    \item $T_1$: \texttt{write(x=1)} from $[1,4]$
+    \item $T_2$: \texttt{read(x)} from $[2,3]$
+\end{itemize}
+
+Since they overlap, either:
+\[
+\texttt{write} \prec \texttt{read}
+\quad \text{or} \quad
+\texttt{read} \prec \texttt{write}
+\]
+is allowed.
+
+% --------------------------------------------------
+\section{Composability Theorem (Linearizability)}
+% --------------------------------------------------
+
+\textbf{Theorem:}  
+A system composed of multiple linearizable objects is itself linearizable.
+
+This means linearizability is a \textbf{composable correctness condition}.
+
+\paragraph{Implementation Note.}
+Linearizability is rarely implemented directly due to performance cost; it is primarily
+used as a reasoning model for verifying correctness.
+
+% --------------------------------------------------
+\section{Progress Guarantees}
+% --------------------------------------------------
+
+\subsection{Wait-Free Methods and Operations}
+
+A method is \textbf{wait-free} if:
+\begin{quote}
+Every thread completes its operation in a finite number of its own steps, regardless of
+the behavior of other threads.
+\end{quote}
+
+Thus, in linearizable implementations that are wait-free:
+\begin{itemize}
+    \item Each thread has guaranteed progress
+    \item No starvation is possible
+\end{itemize}
+
+% --------------------------------------------------
+\section{Sequential Consistency}
+% --------------------------------------------------
+
+Sequential consistency is a \textbf{memory consistency model}, not a correctness condition.
+
+It requires that:
+\begin{quote}
+The result of execution is the same as if all operations were executed in some sequential
+order, and the operations of each individual processor appear in this sequence in the
+order specified by its program.
+\end{quote}
+
+Sequential consistency:
+\begin{itemize}
+    \item Preserves program order within each thread
+    \item Does not respect real-time order across threads
+\end{itemize}
+
+Sequential consistency is a \textbf{guarantee}, not an implementation detail.
+
+% --------------------------------------------------
+\section{Linearizability vs Sequential Consistency}
+% --------------------------------------------------
+
+\begin{itemize}
+    \item Linearizability respects real-time ordering
+    \item Sequential consistency does not
+    \item Linearizability is composable
+    \item Sequential consistency is not composable
+\end{itemize}
+
+% --------------------------------------------------
+\section{Problems and Solutions}
+% --------------------------------------------------
+
+\subsection*{Problem 1}
+Can two overlapping operations be ordered arbitrarily in a linearization?
+
+\subsubsection*{Solution}
+Yes. If operations overlap, either order is allowed, as long as real-time constraints
+from non-overlapping operations are preserved.
+
+\subsection*{Problem 2}
+Is sequential consistency sufficient to ensure linearizability?
+
+\subsubsection*{Solution}
+No. Sequential consistency does not enforce real-time ordering across threads.
+
+\subsection*{Problem 3}
+Why is linearizability composable?
+
+\subsubsection*{Solution}
+Because linearization points of individual objects can be combined into a single global
+order that respects real time.
+
+\subsection*{Problem 4}
+Does wait-freedom imply linearizability?
+
+\subsubsection*{Solution}
+No. Wait-freedom is a progress guarantee, while linearizability is a correctness condition.
+
+\subsection*{Problem 5}
+Can a system be linearizable but not wait-free?
+
+\subsubsection*{Solution}
+Yes. A system may be correct but still allow starvation.
+
+% --------------------------------------------------------------------
+\subsection*{Problem 6: A History That Is Sequentially Consistent but Not Linearizable}
+
+Consider a single shared register initially holding value \texttt{0}.
+
+\begin{itemize}
+    \item Thread $T_1$: \texttt{write(x = 1)}
+    \item Thread $T_2$: \texttt{read(x)} returns \texttt{1}
+    \item Thread $T_3$: \texttt{read(x)} returns \texttt{0}
+\end{itemize}
+
+\subsubsection*{Timeline Diagram}
+
+\begin{center}
+\begin{tikzpicture}[>=Stealth, thick, scale=1]
+    % Timelines
+    \draw (0,2) -- (6,2) node[right] {$T_1$};
+    \draw (0,1) -- (6,1) node[right] {$T_2$};
+    \draw (0,0) -- (6,0) node[right] {$T_3$};
+
+    % Events
+    \draw[|-|] (1,2) -- (4,2) node[midway, above] {write(x=1)};
+    \draw[|-|] (2,1) -- (3,1) node[midway, above] {read(x)=1};
+    \draw[|-|] (4.5,0) -- (5.5,0) node[midway, above] {read(x)=0};
+\end{tikzpicture}
+\end{center}
+
+\subsubsection*{Why This Is Sequentially Consistent}
+
+A valid sequential order exists that preserves program order:
+\[
+\texttt{read(x)=0} \prec \texttt{write(x=1)} \prec \texttt{read(x)=1}
+\]
+
+Each thread’s program order is respected, so the execution is sequentially consistent.
+
+\subsubsection*{Why This Is \emph{Not} Linearizable}
+
+In real time:
+\begin{itemize}
+    \item The write completes before the final read starts
+    \item Therefore, the write \emph{must} appear before the final read
+\end{itemize}
+
+However, the final read returns \texttt{0}, which is impossible if the write has already
+taken effect. Thus, no linearization point placement can satisfy real-time order.
+
+\textbf{Conclusion:} Sequentially consistent but not linearizable.
+
+% --------------------------------------------------------------------
+\subsection*{Problem 7: A History That Is Both Sequentially Consistent and Linearizable}
+
+Again consider a shared register initially holding \texttt{0}.
+
+\begin{itemize}
+    \item Thread $T_1$: \texttt{write(x = 1)}
+    \item Thread $T_2$: \texttt{read(x)} returns \texttt{1}
+\end{itemize}
+
+\subsubsection*{Timeline Diagram}
+
+\begin{center}
+\begin{tikzpicture}[>=Stealth, thick, scale=1]
+    % Timelines
+    \draw (0,1) -- (6,1) node[right] {$T_1$};
+    \draw (0,0) -- (6,0) node[right] {$T_2$};
+
+    % Events
+    \draw[|-|] (1,1) -- (3,1) node[midway, above] {write(x=1)};
+    \draw[|-|] (4,0) -- (5,0) node[midway, above] {read(x)=1};
+\end{tikzpicture}
+\end{center}
+
+\subsubsection*{Why This Is Linearizable}
+
+\begin{itemize}
+    \item The write completes before the read begins
+    \item Real-time order requires write $\prec$ read
+    \item The read returns the written value
+\end{itemize}
+
+A linearization point can be placed inside each operation’s interval satisfying all
+constraints.
+
+\subsubsection*{Why This Is Sequentially Consistent}
+
+The same order:
+\[
+\texttt{write(x=1)} \prec \texttt{read(x)=1}
+\]
+preserves program order and matches the observed values.
+
+\textbf{Conclusion:} This history is both sequentially consistent and linearizable.
+
+\end{document}
