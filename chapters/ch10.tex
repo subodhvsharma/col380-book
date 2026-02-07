@@ -1,0 +1,492 @@
+\chapter{Memory Consistency and Synchronisation}
+
+This chapter explores memory consistency models and synchronisation primitives in parallel programming.
+We begin by examining causal and processor consistency models, which define 
+how memory operations are observed across different threads, and then introduce
+fundamental synchronisation mechanisms including memory fences and atomic operations.
+
+%──────────────────────────────────────────────────────────────────────────────
+\section{Causal Consistency}
+
+\subsection{The Happens-Before Relation}
+
+Causal consistency is built upon a fundamental concept known as the 
+\ppterm{happens-before relation}, denoted $\rightarrow$. This relation captures
+the intuitive notion of causality: if one event \emph{could have influenced}
+another, then they are causally related.
+
+\begin{ppkey}
+The happens-before relation ($\rightarrow$) is defined by three rules:
+\begin{enumerate}
+  \item \textbf{Thread order:} If in a thread, operation $a$ comes before $b$,
+        then $a \rightarrow b$.
+  \item \textbf{Reads-from:} If a read operation $R$ reads the value from a 
+        write operation $W$, then $W \rightarrow R$.
+  \item \textbf{Transitivity:} If $a \rightarrow b$ and $b \rightarrow c$, 
+        then $a \rightarrow c$.
+\end{enumerate}
+\end{ppkey}
+
+Under causal consistency, we have the following guarantees:
+
+\begin{ppdefn}
+\textbf{Causal Writes:} If process $P$ writes to $x$ (say $w_1$), and then some 
+process observes $w_1$ and subsequently writes to $y$ (say $w_2$), then 
+$w_1 \rightarrow w_2$. Every process must observe the same order of causally 
+related writes.
+\end{ppdefn}
+
+%──────────────────────────────────────────────────────────────────────────────
+\subsection{Causal Consistency Examples}
+
+\begin{ppexample}
+Consider the following execution trace with concurrent writes to the same variable:
+
+\begin{center}
+\begin{tabular}{l l}
+\toprule
+\textbf{Thread} & \textbf{Operations} \\
+\midrule
+A & $x = a$ \\
+B & $x = b$ \\
+C & $y_1 = x ~(b), \quad y_2 = x ~(a)$ \\
+D & $z_1 = x ~(a), \quad z_2 = x ~(b)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Analysis:}
+\begin{itemize}
+  \item To justify Thread C's behaviour: $W(x, b) \rightarrow R(x, b) \rightarrow W(x, a) \rightarrow R(x, a)$
+  \item To justify Thread D's behaviour: $W(x, a) \rightarrow R(x, a) \rightarrow W(x, b) \rightarrow R(x, b)$
+  \item Since the two writes ($x=a$ and $x=b$) are concurrent and \textbf{not} 
+        causally related, different threads can see them in different orders.
+\end{itemize}
+
+\textbf{Verdict:} This execution is \ppterm{causally consistent}.
+\end{ppexample}
+
+\begin{ppexample}
+Now consider an execution where a causal dependency is introduced:
+
+\begin{center}
+\begin{tabular}{l l}
+\toprule
+\textbf{Thread} & \textbf{Operations} \\
+\midrule
+A & $x = a$ \\
+B & read $x = a$ (obtains value from A), then $x = b$ \\
+C & read $x = b$, then read $x = a$ \\
+D & read $x = a$, then read $x = b$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Analysis:}
+\begin{itemize}
+  \item On Thread B: $W(x, a) \rightarrow R(x, a)$ (reads-from) and 
+        $R(x, a) \rightarrow W(x, b)$ (program order).
+  \item By transitivity: $W(x, a) \rightarrow W(x, b)$.
+  \item This establishes a \textbf{causal dependency}: $W(a)$ must be seen 
+        before $W(b)$ by all threads.
+  \item Thread C \textbf{violates} this by seeing $x=b$ then $x=a$.
+\end{itemize}
+
+\textbf{Verdict:} This execution is \ppterm{NOT causally consistent}.
+\end{ppexample}
+
+\begin{pppitfall}
+A common mistake is assuming that if writes are made by different threads, 
+they can always be observed in any order. This is only true when the writes 
+are truly concurrent. Once a causal link is established (e.g., one thread 
+reads a value and then performs its own write), all threads must respect 
+the resulting order.
+\end{pppitfall}
+
+%──────────────────────────────────────────────────────────────────────────────
+\section{Processor Consistency}
+
+Processor consistency (PC) provides a weaker set of guarantees than causal 
+consistency. It is designed to reflect the behaviour of many modern 
+multiprocessor systems.
+
+\begin{ppkey}
+\textbf{Processor Consistency Rules:}
+\begin{enumerate}
+  \item Writes by a single processor are observed in the order they were issued.
+  \item Writes from different processors to the \emph{same location} must be 
+        seen in the same order by all processors.
+\end{enumerate}
+\end{ppkey}
+
+\begin{ppnote}
+Processor consistency is \textbf{weaker} than causal consistency. The key 
+difference is that PC does not track dependencies across different memory 
+locations through reads. This allows for more relaxed orderings in hardware.
+\end{ppnote}
+
+%──────────────────────────────────────────────────────────────────────────────
+\subsection{Processor Consistency vs Causal Consistency}
+
+Consider this scenario:
+\begin{center}
+\begin{tabular}{l l}
+\toprule
+\textbf{Thread} & \textbf{Operations} \\
+\midrule
+$T_1$ & $W(x, 1)$ \\
+$T_2$ & $R(x, 1), \quad W(y, 1)$ \\
+$T_3$ & $R(y, 1), \quad R(x, v)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Under Processor Consistency:}
+Even if $T_3$ reads $y = 1$, it is \textbf{not} obligated to see $x = 1$. 
+The value $v$ can be $0$ or $1$ because there is no PC rule requiring 
+cross-location ordering.
+
+\textbf{Under Causal Consistency:}
+Because $W(x, 1) \rightarrow R(x, 1) \rightarrow W(y, 1)$, a causal link 
+is formed: $W(x, 1) \rightarrow W(y, 1)$. Thus, if $T_3$ reads $y = 1$, 
+it \textbf{must} see $x = 1$.
+
+%──────────────────────────────────────────────────────────────────────────────
+\subsection{Processor Consistency Examples}
+
+\begin{ppexample}
+Consider this execution:
+
+\begin{center}
+\begin{tabular}{l l}
+\toprule
+\textbf{Thread} & \textbf{Operations} \\
+\midrule
+$T_1$ & $W(x, 1), \quad W(x, 2)$ \\
+$T_2$ & $R(x, 2), \quad W(y, 3)$ \\
+$T_3$ & $R(y, 3), \quad R(x, 1)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Verdict:} This execution is \ppterm{processor consistent}. 
+Thread $T_3$ is allowed to see the stale value $x=1$ even after seeing 
+$y=3$ because there is no cross-processor ordering requirement for 
+different locations like $x$ and $y$.
+\end{ppexample}
+
+\begin{ppexample}
+Now consider this execution:
+
+\begin{center}
+\begin{tabular}{l l}
+\toprule
+\textbf{Thread} & \textbf{Operations} \\
+\midrule
+$T_1$ & $W(x, 1), \quad W(x, 2), \quad W(y, 3)$ \\
+$T_2$ & $R(y, 3), \quad R(x, 1)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Verdict:} This execution is \ppterm{NOT processor consistent}. 
+It violates the program order of $T_1$: if $y=3$ is seen, then $x$ must 
+be seen as at least $2$ (since $W(x, 2)$ precedes $W(y, 3)$ in $T_1$'s 
+program order and PC requires writes by a single processor to be observed 
+in order).
+\end{ppexample}
+
+%──────────────────────────────────────────────────────────────────────────────
+\section{Synchronisation}
+
+Synchronisation primitives are essential tools for coordinating threads in 
+parallel programs. Different synchronisation mechanisms provide different 
+guarantees and are suitable for different scenarios.
+
+\begin{ppkey}
+\textbf{Types of Synchronisation Tools:}
+\begin{itemize}
+  \item \textbf{Memory fences:} Force ordering of memory operations 
+        (e.g., \ppinline{\#pragma omp flush}, hardware \ppinline{mfence})
+  \item \textbf{Atomic Operations:} Operations that happen uninterrupted 
+        (e.g., Test \& Set, Fetch \& Add, Compare \& Swap)
+  \item \textbf{Critical sections, Locks, Mutexes:} Ensure events should 
+        \textbf{not} happen together (mutual exclusion)
+  \item \textbf{Barriers:} Ensure events should happen together 
+        (synchronisation points)
+  \item \textbf{Wait, Condition variables:} Ensure event A should happen 
+        before event B (ordering)
+\end{itemize}
+\end{ppkey}
+
+%──────────────────────────────────────────────────────────────────────────────
+\subsection{Properties of Synchronisation}
+
+When analysing synchronisation mechanisms, we consider two key properties:
+\ppterm{safety} (nothing bad happens) and \ppterm{liveness} (something good 
+eventually happens).
+
+\begin{center}
+\small
+\begin{tabular}{l c c}
+\toprule
+\textbf{Progress} & \textbf{Lock-free} & \textbf{Lock-based} \\
+\textbf{Guarantees} & (Sched. Independent) & (Sched. Dependent) \\
+\midrule
+Everyone Progresses & Wait-Free & Starvation-Free \\
+Someone Progresses & Lock-Free & Deadlock-Free \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%──────────────────────────────────────────────────────────────────────────────
+\section{The Flush Operation}
+
+The flush operation is a memory fence that ensures visibility of memory 
+operations across threads.
+
+\begin{ppdefn}
+\textbf{Flush} performs two primary actions:
+\begin{enumerate}
+  \item Forces the thread's temporary view of variables to be written back 
+        to memory.
+  \item Forces the thread to invalidate its local copy and reload variables 
+        from memory.
+\end{enumerate}
+\end{ppdefn}
+
+\begin{pppitfall}
+Flush only ensures \textbf{visibility}, not atomicity or mutual exclusion. 
+A common misconception is that using flush provides all the synchronisation 
+guarantees needed for correct concurrent programming.
+\end{pppitfall}
+
+\begin{ppexample}
+Here is an \textbf{incorrect} attempt at mutual exclusion using only flush:
+
+\begin{ppprogram}{Incorrect mutual exclusion attempt using flush}{prog:flush-incorrect}
+\begin{lstlisting}[language=OpenMP]
+// Thread A                      // Thread B
+flagA = 1;                       flagB = 1;
+#pragma omp flush                #pragma omp flush
+if (flagB == 0) {                if (flagA == 0) {
+    shared++;                        shared++;
+}                                }
+flagA = 0;                       flagB = 0;
+#pragma omp flush                #pragma omp flush
+\end{lstlisting}
+\end{ppprogram}
+
+This approach can fail because, despite the flushes ensuring visibility, 
+both threads can simultaneously see the other's flag as 0 if their reads 
+occur before the other's flush completes. Proper mutual exclusion requires 
+atomic operations or locks.
+\end{ppexample}
+
+%──────────────────────────────────────────────────────────────────────────────
+\section{Atomic Operations}
+
+Atomic operations are the building blocks for lock-free programming. They 
+guarantee that an operation completes without interruption.
+
+%──────────────────────────────────────────────────────────────────────────────
+\subsection{Test-and-Set (TAS)}
+
+\begin{ppdefn}
+\textbf{Test-and-Set (TAS)} atomically reads a memory location, sets it to 1, 
+and returns the old value.
+\end{ppdefn}
+
+\begin{ppprogram}{Test-and-Set semantics}{prog:tas}
+\begin{lstlisting}[language=C]
+bool test_and_set(bool* location) {
+    bool old_value = *location;   // Read current value
+    *location = true;             // Set to true
+    return old_value;             // Return original value
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}
+Test-and-Set is commonly used to implement simple spinlocks. A thread 
+acquires the lock by spinning until \ppinline{test\_and\_set(\&lock)} 
+returns \ppinline{false}.
+\end{ppnote}
+
+\begin{pppitfall}
+TAS-based spinlocks suffer from high cache contention. Every spinning 
+thread repeatedly writes to the lock location, causing cache invalidations 
+across all cores. This is known as the ``cache-line bouncing'' problem.
+\end{pppitfall}
+
+\subsubsection{Implementing a TAS-Based Spinlock}
+
+Using the Test-and-Set primitive, we can implement a simple spinlock. The 
+following C++ implementation uses the standard library's 
+\ppinline{std::atomic\_flag} type, which provides the \ppinline{test\_and\_set} 
+operation.
+
+\begin{ppprogram}{TAS-based spinlock implementation}{prog:tas-lock}
+\begin{lstlisting}[language=C++]
+class TASLock {
+private:
+    std::atomic_flag lock_flag = ATOMIC_FLAG_INIT; // initialized to false
+    
+public:
+    void lock() {
+        // Spin until we successfully acquire the lock
+        while (lock_flag.test_and_set(std::memory_order_acquire)) {
+            // Lock was already held, keep spinning
+        }
+    }
+    
+    void unlock() {
+        lock_flag.clear(std::memory_order_release);
+    }
+};
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppexample}
+Here is how the TASLock would be used to protect a critical section:
+
+\begin{lstlisting}[language=C++]
+TASLock my_lock;
+int shared_counter = 0;
+
+void increment_counter() {
+    my_lock.lock();
+    shared_counter++;  // Critical section
+    my_lock.unlock();
+}
+\end{lstlisting}
+\end{ppexample}
+
+\begin{ppkey}
+\textbf{How the TAS Lock Works:}
+\begin{enumerate}
+  \item Initially, \ppinline{lock\_flag} is \ppinline{false}.
+  \item Thread A calls \ppinline{lock()}: TAS reads \ppinline{false}, sets to 
+        \ppinline{true}, returns \ppinline{false} $\rightarrow$ exits the 
+        while loop (lock acquired).
+  \item Thread B calls \ppinline{lock()}: TAS reads \ppinline{true}, sets to 
+        \ppinline{true}, returns \ppinline{true} $\rightarrow$ keeps spinning.
+  \item When A calls \ppinline{unlock()}, flag becomes \ppinline{false}.
+  \item Thread B's next TAS reads \ppinline{false}, sets to \ppinline{true}, 
+        returns \ppinline{false} $\rightarrow$ acquires lock.
+\end{enumerate}
+\end{ppkey}
+
+\begin{ppnote}
+The memory orderings \ppinline{memory\_order\_acquire} and 
+\ppinline{memory\_order\_release} ensure that:
+\begin{itemize}
+  \item No memory operations in the critical section can be reordered 
+        \emph{before} the lock acquisition.
+  \item No memory operations in the critical section can be reordered 
+        \emph{after} the lock release.
+\end{itemize}
+This provides the necessary synchronisation guarantees for correct mutual 
+exclusion.
+\end{ppnote}
+
+%──────────────────────────────────────────────────────────────────────────────
+\subsection{Fetch-and-Add (FAA)}
+
+\begin{ppdefn}
+\textbf{Fetch-and-Add (FAA)} atomically adds a value to a memory location 
+and returns the old value.
+\end{ppdefn}
+
+\begin{ppprogram}{Fetch-and-Add semantics}{prog:faa}
+\begin{lstlisting}[language=C]
+T fetch_add(T* location, T increment) {
+    T old_value = *location;          // Read current value
+    *location = old_value + increment; // Add increment
+    return old_value;                  // Return original value
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppexample}
+Fetch-and-Add is useful for implementing atomic counters, ticket locks, 
+and barriers. For example, to atomically increment a shared counter:
+
+\begin{lstlisting}[language=C]
+int old = fetch_add(&counter, 1);
+// old now contains the value before increment
+// counter is now counter + 1
+\end{lstlisting}
+\end{ppexample}
+
+\begin{pppitfall}
+Limitations of Fetch-and-Add:
+\begin{itemize}
+  \item No conditional updates --- the addition always happens
+  \item Limited to addition operations
+  \item Cache line contention when multiple threads access the same location
+  \item Risk of integer overflows/underflows in the presence of many 
+        concurrent operations
+\end{itemize}
+\end{pppitfall}
+
+%──────────────────────────────────────────────────────────────────────────────
+\section{Summary}
+
+This chapter introduced key concepts in memory consistency and synchronisation 
+for parallel programming. Understanding these concepts is essential for writing 
+correct and efficient concurrent programs.
+
+\textbf{Memory Consistency Models} define the rules governing how memory 
+operations are observed across different threads:
+
+\begin{itemize}
+  \item \textbf{Causal Consistency} ensures that causally related operations 
+        are observed in a consistent order by all threads. The happens-before 
+        relation ($\rightarrow$) captures causality through thread order, 
+        reads-from relationships, and transitivity. When a causal chain is 
+        established between writes, all threads must observe them in the 
+        same order.
+  
+  \item \textbf{Processor Consistency} is a weaker model that only guarantees 
+        (1) writes by a single processor are observed in order, and 
+        (2) writes to the same location are seen in the same order by all 
+        processors. Unlike causal consistency, PC does not track dependencies 
+        across different memory locations through reads.
+\end{itemize}
+
+\textbf{Synchronisation Primitives} provide mechanisms for coordinating 
+threads:
+
+\begin{itemize}
+  \item \textbf{Memory Fences (Flush)} force visibility of memory operations 
+        but do not provide atomicity or mutual exclusion. The flush operation 
+        writes back local changes to memory and invalidates cached copies.
+  
+  \item \textbf{Atomic Operations} execute without interruption:
+  \begin{itemize}
+    \item \textbf{Test-and-Set (TAS)} atomically reads a location, sets it 
+          to 1, and returns the old value. It is commonly used to implement 
+          spinlocks, though it suffers from cache contention issues.
+    \item \textbf{Fetch-and-Add (FAA)} atomically adds a value to a location 
+          and returns the old value. It is useful for counters and ticket 
+          locks but cannot perform conditional updates.
+  \end{itemize}
+\end{itemize}
+
+\textbf{Progress Guarantees} classify synchronisation mechanisms:
+
+\begin{itemize}
+  \item \textbf{Wait-Free:} Every thread makes progress regardless of others 
+        (strongest guarantee).
+  \item \textbf{Lock-Free:} At least one thread makes progress at any time.
+  \item \textbf{Starvation-Free:} Every thread eventually makes progress 
+        (requires fair scheduling).
+  \item \textbf{Deadlock-Free:} At least one thread eventually makes progress.
+\end{itemize}
+
+When implementing concurrent data structures and algorithms, choose the 
+appropriate consistency model and synchronisation primitives based on your 
+correctness requirements and performance constraints. Stronger guarantees 
+(like causal consistency and wait-free algorithms) provide more predictable 
+behaviour but may incur higher overhead.
