@@ -1,0 +1,320 @@
+\chapter{Atomic Synchronization Primitives}
+
+
+\section{Key Learning Outcomes}
+\begin{itemize}
+  \item Understand Test-and-Set, and how to implement locks with it.
+  \item Understand Compare-and-Swap operation.
+  \item Understand lock-free data structures and implementation of a lock-free Stack.
+\end{itemize}
+
+\section{Motivation}
+% TODO: Use 2-3 examples
+
+Mutual exclusion ensures that threads trying to access a critical section of the code, do this in a sequential manner, thus avoiding data races. This can be easily done using locks.All threads race to acquire a lock, and the one that succeeds is the one that can access the critical section. The process of acquiring a mutex lock can be represented as a state machine as shown in Figure~\ref{fig:test-and-set-state-machine}. 
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.8\textwidth]{pictures/test-and-set-state-machine.png}
+  \caption{State machine representing when a lock can be obtained or not. Starting from S\textsubscript{0}, if the Lock variable is 0, the lock can be obtained by setting the Lock variable to 1, and thus transitioning to S\textsubscript{1}. If Lock variable is 1, the thread keeps spinning until the Lock variable is 0. S\textsubscript{1} is the state where the lock is held by a thread.}
+  \label{fig:test-and-set-state-machine}
+\end{figure}
+
+\subsection{Problems with Locks}
+Locks are easy to use, and can be used to synchronize threads. However, they can have the following issues for an inexperienced programmer.
+\begin{itemize}
+  \item \ppinline{Priority inversion} : A higher priority thread holding a lock is preempted by a lower priority thread, and the lower priority thread is able to acquire the lock.
+  \item \ppinline{Convoying} : Due to the scheduling quantum being exhausted, or due to an interrupt, a lock holding thread may be descheduled. Since the lock-holding thread is not able to progress, other waiting threads can queue up behind it.
+  \item \ppinline{Deadlock} : Different threads may attempt to acquire locks in a different order, and thus form a cycle of locks. Deadlock avoidance is hard to implement, and can lead to performance degradation.
+\end{itemize}
+
+The problems of locking can be bypassed using atomic primitives like Fetch-and-Add, Test-and-Set, and Compare-and-Swap. These primitives are implemented using hardware instructions, and are guaranteed to be atomic. The atomic operations Test-and-Set and Compare-and-Swap are covered further in this chapter.
+\section{Test-and-Set}
+
+Test-and-Set atomically reads the value at a memory location, sets it to true, and returns the previous value at the location as shown in Program~\ref{prog:test-and-set}. This operation is accomplished using a hardware instruction, that guarantees atomicity.
+
+\begin{ppprogram}{Test-and-Set}{prog:test-and-set}
+  \begin{lstlisting}[language=C,commentstyle=\color{blue}]
+  
+bool test_and_set(bool* location) {
+  // Extracting the previous value at the location
+  bool old_value = *location;   
+
+  // Setting location to True, regardless of its old value
+  // Overwriting by each thread causes cache contention
+  *location = true;   
+  
+  // Returning the previous value at the location
+  return old_value;             
+}    
+
+\end{lstlisting}
+\end{ppprogram}
+
+\subsection{Implementing locks with Test-and-Set}
+While locking, each thread individually checks the value of Lock variable. If the current value of Lock variable is 1, thenthe thread has to wait in a spinloop until the Lock variable is 0. If the current value of Lock variable is 0, the thread can acquire the lock by setting the Lock variable to 1. 
+
+For unlocking, the thread simply clears the Lock variable to 0. The implementation of Test-and-Set lock is shown in Program~\ref{prog:test-and-set-lock}.
+
+\begin{ppprogram}{Test-and-Set Lock}{prog:test-and-set-lock}
+  \begin{lstlisting}[language=C,commentstyle=\color{blue}]
+  
+    std:: atomic_flag lockV = ATOMIC_FLAG_INIT;
+
+    void lock(){
+      while(lockV.test_and_set()){
+        // lock is occupied by another thread,
+        // keep spinning
+      }
+    }
+
+    void unlock(){
+      lockV.clear();
+    }
+
+    ...
+
+    TASLock myLock;
+
+    void inc(){
+      myLock.lock();
+      shared_counter++;
+      myLock.unlock();
+    }
+
+\end{lstlisting}
+\end{ppprogram}
+
+
+\subsection{Performance of Test-and-Set Locks}
+Test-and-Set has the following pitfalls, that parallel programmers need to be aware of:
+
+\begin{itemize}
+  \item Test-and-Set locks are not fair. There can be one or more threads that never acquire a lock.
+  \item On a shared bus architecture, a TAS operation is broadcasted on the bus to all the processors. This causes each processor to discard its cached copies of the Lock variable, and instead read the value from the main memory. This can cause a significant performance penalty, as the processor has to wait for the value to be read from the main memory.
+  \item Moreover, when the thread holding the lock releases it, this process may be delayed, since the bus is occupied by other spinning threads.
+  \item A slightly different kind of lock called Test-and-Test-and-Set (TTAS)\cite{ttas-citation} lock first repeatedly reads the lock variable until it is free. At this point, when the lock appears to be free, a TAS operation is performed to acquire the lock. This leads to a performance improvement compared to the TAS lock as each spinning thread only encounters a cache miss once, when the lock is read for the first time. Each repeated read on the lock does not cause cache miss, while another thread is holding it. The performance comparison of TAS and TTAS locks is shown in Figure~\ref{fig:tas-vs-ttas-graph}.
+  \item Acquiring a lock with high contention, i.e competing with multiple spinning threads vying for the same lock, can cause high bus traffic, and can lead to performance degradation. An exponential backoff strategy can be used to reduce the bus traffic, by introducing a random delay between each attempt to acquire the lock. Each time the lock is not acquired, the delay is doubled, up to a maximum delay.
+\end{itemize}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.3\textwidth]{pictures/tas-vs-ttas-graph.png}
+  \caption{Performance comparison of Test-and-Set and Test-and-Test-and-Set (TTAS) locks\cite{herlihy_shavit}}
+  \label{fig:tas-vs-ttas-graph}
+\end{figure}
+
+\section{Compare-and-Swap}
+
+The CompareAndSwap() method is a synchronization operation that atomically compares the value at a memory location with an expected value and updates the location with a new value if they match. This operation is also known as CompareAndSet() or CompareAndExchange(). For brevity, the term `CAS` will be used to refer to this operation. The CAS function returns `True` if the value at the location was successfully changed, and 'False' if it was not.
+
+\begin{itemize}
+    \item CAS is implemented as CMPXCHG on Intel and AMD architectures, and as CAS on SPARC architecture.  
+    \item Java implements CAS by a comapreAndSet() method present in the reference classes of the `java.util.concurrent.atomic` library.
+    \item In C\#, CAS functionality is provided by the 
+    \newline
+    Interlocked.CompareExchange method.
+    \item In C++, CAS implementation is provided by the 
+    \newline
+    \texttt{std::atomic::compare\_exchange\_weak} and 
+    \newline
+    \texttt{std::atomic::compare\_exchange\_strong} methods.
+\end{itemize}
+
+\begin{ppnote}
+ \newline 
+ CAS on Sparc architecture returns the location's previous value to be used for a retry if the CAS operation fails. 
+ \newline
+ \newline
+ Intel Pentium's CMPXCHG implmentation returns both the previous value and the booleanresult of the CAS operation.
+\end{ppnote}
+
+Depending on the implementation, if the value at the location is not equal to the expected value and thus not updated, the expected value is overwritten with the value at the location. This version of the CAS implmenetation is present in Program~\ref{prog:cas}. Overwriting the expected value with the value at the location can be used to retry the CAS operation with this recent value now updated in the expected variable.
+
+
+\begin{ppprogram}{Compare and Swap}{prog:cas}
+  \begin{lstlisting}[language=C,commentstyle=\color{blue}]
+  bool compare_and_swap(T* location, T* expected, T new_value) {
+    
+    if (*location == *expected) { 
+      // Value at location updated with new_value
+      *location = new_value; 
+      return true;
+    } else {
+      // Expected value updated with value at location
+      *expected = *location; 
+      return false;
+    }
+      
+  }
+\end{lstlisting}
+\end{ppprogram}
+
+\subsection{Issues with Compare-and-Swap}
+CAS operations have the following pitfalls, that parallel programmers need to be aware of:
+
+\begin{itemize}
+  \item \ppinline{ABA problem} : The CAS operation checks if the value at the location is equal to the expected value. If it is, the value is updated to the new value. However, if the value at the location is not equal to the expected value, the CAS operation fails. This can lead to a race condition, where a thread updates the value at the location, and another thread updates it back to the original value.
+  \item Since CAS does not detect overwrites in a memory location, an additional tag or version field can be used to detect changes in the value at the location. A DCAS(Double Compare and Swap) operation can also be used.
+  \item Alternative instructions like Load-Linked and Store-Conditional (LL/SC) can be used instead of CAS, as LL/SC do not have the ABA problem.
+  \item However, CAS or LL/SC can be significantly slower as they take more cycles to execute compared to Load and Store operations, due to the presence of a memory barrier in the former operations that prevents compiler optimizations like out-of-order execution.
+\end{itemize}
+
+\section{Lock-free Data Structures}
+
+A data structure whose methods can be concurrently invoked by multiple threads, in a thread-safe manner(essentially not allowing data races), is called a \textbf{Lock-free} data structure.
+
+\begin{ppdefn}
+:  A method is \textbf{Lock-free} if it guarantees that some call always finishes in a finite number of steps. \cite{herlihy_shavit}
+\end{ppdefn}
+
+  
+\subsection{Lock-free Stack}
+The data structure Stack operates on a LIFO(Last In First Out) principle. The push() operation adds an element to the top of the stack, and the pop() operation removes the top element from the stack. Both these operations need to synchronize at a single location, i.e., the top of the stack. 
+\newline
+\newline
+A lock-free Stack, also called as Treiber Stack\cite{thomas1986systems}, allows mulitple threads to push and pop elements from the stack concurrently, without the need for a lock.
+
+\subsubsection{Push Method}
+The \ppinline{push()} method accepts a value for a new Node to be added, to the top of the stack as shown in Program~\ref{prog:lock-free-stack-push}. 
+\newline
+\newline
+First, a new node to be added is created, pointed by \ppinline{new\_top}, and the pointer to the top node is atomically loaded using the \ppinline{load()} method in \ppinline{old\_top}. Inside the do-while loop, the next pointer of the new node is set to \ppinline{old\_top}. 
+\newline
+\newline
+Using CAS, an attempt is made to write value of \ppinline{new\_top} to \ppinline{top}, if \ppinline{top} is equal to \ppinline{old\_top}. If the CAS operation succeeds, the do-while loop is exited and the size of the stack is atomically incremented using the \ppinline{fetch\_add()} method. If the CAS operation fails, the loop is retried with \ppinline{old\_top} updated to the recent value of \ppinline{top} observed by CAS.
+\begin{ppprogram}{Lock-free Stack push() method}{prog:lock-free-stack-push}
+\begin{lstlisting}[language=C,commentstyle=\color{blue}]
+
+public class LockFreeStack<T> {
+  ...
+
+  public void push(T value){
+    Node *new_top = new Node(value);
+
+    // Atomically loading top of the stack
+    Node *old_top = top.load();
+
+    do{
+      // Setting next pointer of new node to the old_top
+      new_top->next = old_top;
+
+      // If top == old_top, set top to new_top and return 
+      // True to break from loop, else set old_top to top 
+      // and return False to retry the loop
+    } while(!top.compare_and_exchange(old_top, new_top));
+
+    // Atomically increment the size of the stack
+    size.fetch_add(1);
+  }
+}
+
+\end{lstlisting}
+\end{ppprogram}
+
+
+\subsubsection{Pop Method}
+The \ppinline{pop()} method removes the top node from the stack and returns it as shown in Program~\ref{prog:lock-free-stack-pop}.
+\newline
+\newline
+First, the pointer to the top node is atomically loaded using the \ppinline{load()} method in \ppinline{old\_top}. The pointer \ppinline{new\_top} is initialized to NULL. Inside the do-while loop, \ppinline{new\_top} is set to the next pointer of \ppinline{old\_top}, if \ppinline{old\_top} is not NULL. 
+\newline
+\newline
+Using CAS, an attempt is made to write value of \ppinline{new\_top} to \ppinline{top}, if \ppinline{top} is equal to \ppinline{old\_top}. If the CAS operation succeeds, the do-while loop is exited and the popped node is returned. If the CAS operation fails, \ppinline{new\_top} is set to NULL and the loop is retried with \ppinline{old\_top} updated to the current top of the stack.
+
+\begin{ppprogram}{Lock-free Stack pop() method}{prog:lock-free-stack-pop}
+\begin{lstlisting}[language=C,commentstyle=\color{blue}]
+
+public class LockFreeStack<T> {
+  ...
+
+  public T pop(){
+
+    // Atomically loading top of the stack
+    Node *old_top = top.load();
+
+    // Initializing new_top to nullptr
+    Node *new_top = nullptr;
+
+    do{
+
+      // If stack is not empty, setting new_top to 
+      // the next node, else new_top remains nullptr
+      if(old_top != nullptr)
+        new_top = old_top->next;
+      else
+        new_top = nullptr;
+
+    // If top == old_top, set top to new_top and return 
+    // True to break from loop, else set old_top to top 
+    // and return False to retry the loop
+    }while(!top.compare_and_exchange(old_top, new_top));
+
+    // Decreasing stack size if the stack was not empty
+    if(old_top != nullptr)
+      size.fetch_and_decrement(1);
+
+    // Returning popped node
+    return old_top;
+
+  }
+\end{lstlisting}
+\end{ppprogram}
+
+For both push() and pop() methods, the linearization point is the CAS operation. Using CAS, the contention area in the push and pop methods is reduced to a single location, the top of the stack.
+
+\subsubsection{Optimizations to Lock-free Stack}
+There are several optimizations that can be applied to the lock-free Stack to improve its performance.
+
+\begin{itemize}
+  \item \ppinline{Sequential bottleneck} : The lock-free Stack is bottlenecked due to the sequential nature of each push and pop operation to be ordered behind each other based on successful CAS operations. An \ppinline{Elimination Array}\cite{herlihy_shavit} can be used as a backoff scheme, to match push and pop operations that can cancel each other out, and thus improve the performance of the Stack. If a thread fails to complete its CAS operation, it can be added to the elimination array, in order to be matched with a matching push/pop operation that can cancel it out.
+  \item In order to implement the elimination array, a coordination structure called \ppinline{Lock-free Exchanger}\cite{herlihy_shavit} needs to be used.
+\end{itemize}
+
+\section{Summary}
+The atomic synchronization primitives like Test-and-Set and Compare-and-Swap offer a mechanism to use the functionality of locks, without the problems of locking. They are also faster than locks, and can be used to implement lock-free data structures.
+
+
+\section{Exercises with their solutions}
+\begin{ppexercises}
+  \ppexercise{In the TAS lock implementation shown in Program~\ref{prog:test-and-set-lock}, explain why `\ppinline{*location = true}' is correct to use in both situations when the lock is free and when it is occupied by another thread?
+  \par\smallskip\textbf{Solution.} 
+  \newline
+  When the lock is free, `\ppinline{*location = true}' sets the lock to True, thus acquiring it, and returns the previous value of the lock, which is False. 
+  \newline
+  When the lock is occupied by another thread, `\ppinline{*location = true}' overwrites the lock to True, and returns the previous value of the lock, which is True.
+  
+  Therefore, only one threads keeps ownership of the lock at one time.}
+
+
+  \ppexercise{Why is the Test-and-Set lock slow?
+  \par\smallskip\textbf{Solution.} 
+  Each spinning thread keeps overwriting the lock, which causes that variable to be thrown out of cache for other processors. Therefore, each access to the lock causes a cache miss, leading to increased bus traffic, and thus more contention.}
+
+
+  \ppexercise{In Program~\ref{prog:cas}, explain why `\ppinline{*expected = *location}' is correct to use in the else block?
+  \par\smallskip\textbf{Solution.} 
+  If the CAS operation fails, the expected value is updated with the value at the location. Thus, the next CAS operations will be attempted using the most recently seen value of the location in question, increasing chances of CAS succeeding in the next invocation.
+  }
+
+  \ppexercise{Explain the ABA problem with CAS.
+  \par\smallskip\textbf{Solution.} 
+  The ABA problem occurs when the value at the location is changed from A to B, and then back to A. The CAS operation checks if the value at the location is equal to the expected value. If it is, the value is updated to the new value. However, if the value at the location is not equal to the expected value, the CAS operation fails. This can lead to a race condition, where a second thread updates the value at the location, and a third thread updates it back to the original value. CAS is unable to detect this overwrite, and may lead to undesired program behavior.
+  }
+
+  \ppexercise{Explain two types of locks that are commonly used, and in which scenarios are they suitable to use.
+  \par\smallskip\textbf{Solution.} 
+  If a thread keeps on trying to acquire a lock in a loop, it is called a \ppinline{Spinlock}. Repeatedly trying for the lock is called spinning or busy-waiting. Spinlocks take up CPU cycles while waiting for the lock, and are suitable where the lock dealy is expected to be short.
+
+  Another type of locks use \ppinline{Blocking} where the thread is suspended and put to sleep until the lock is available. This is suitable where the lock delay is expected to be long.
+  }
+
+
+  \ppexercise{How can contention across multiple threads be relieved while spinning for a lock?
+  \par\smallskip\textbf{Solution.} 
+    An exponential backoff strategy can be used to relieve contention across multiple threads while spinning for a lock. The thread can wait for a random amount of time before trying again. The wait time can be increased exponentially, up to a maximum wait time. This helps to reduce the CPU cycles wasted on spinning, and helps to relieve contention.
+  }
+\end{ppexercises}
+
+\section{Author}
+This chapter was completely written by \textbf{Vipul Nayyar}(2024CSZ8495), using `Cursor' Code Editor for help with Latex code debugging and formatting.
