@@ -1,0 +1,696 @@
+\chapter{CUDA Atomics, Streams, and Matrix Multiplication}
+\label{ch:cuda-atomics-matmul}
+
+\section*{Learning Outcomes}
+\addcontentsline{toc}{section}{Learning Outcomes}
+
+\begin{enumerate}
+    \item Understand the semantics of \textbf{atomic operations in CUDA} (e.g., \texttt{atomicAdd}), including how they ensure indivisible updates under concurrent execution.
+    \item Analyze the \textbf{performance and execution implications of atomics}, including contention, serialization (within and across warps), and differences between shared and global memory.
+    \item Evaluate the \textbf{limitations of atomic operations under CUDA’s relaxed memory model}, including the distinction between atomicity and visibility, and the role of memory fences.
+    \item Understand the execution model of \textbf{CUDA streams}, including default stream behavior and how operations are ordered within a stream.
+    \item Analyze how \textbf{multiple streams enable overlap} of computation and memory transfers, and identify the conditions required for true concurrency (e.g., independence, pinned memory).
+    \item Apply \textbf{stream-level synchronization mechanisms} (e.g., \texttt{cudaStreamSynchronize}) to coordinate execution while avoiding unnecessary global synchronization.
+    \item Formulate the \textbf{matrix multiplication problem} and analyze its computational complexity and memory access characteristics.
+    \item Compare \textbf{sequential and OpenMP-based implementations}, including the impact of multi-core parallelism, memory bandwidth limitations, and cache behavior.
+    \item Implement and evaluate \textbf{naive CUDA matrix multiplication}, including thread mapping strategies and identification of memory-bound performance bottlenecks.
+    \item Design and analyze \textbf{tiled matrix multiplication} on both CPUs (cache blocking) and GPUs (shared memory), emphasizing data reuse, synchronization, and performance trade-offs.
+\end{enumerate}
+
+
+\section*{Recap from Previous Lecture}
+\addcontentsline{toc}{section}{Recap from Previous Lecture}
+
+\begin{itemize}
+    \item Shared memory in CUDA is explicitly declared using the \texttt{\_\_shared\_\_} qualifier and provides low-latency storage for threads within a block.
+    \item Shared memory is organized into \textbf{banks}, and \textbf{bank conflicts} occur when multiple threads access the same bank simultaneously, leading to serialized access depending on access stride.
+    \item \textbf{Stencil computations} motivate the use of shared memory by enabling reuse of neighboring data (including halo regions) loaded from global memory.
+    \item \texttt{\_\_syncthreads()} provides \textbf{block-level synchronization}, acting as both an execution barrier and a memory ordering primitive ensuring visibility of writes across threads in a block.
+    \item \texttt{\_\_syncwarp()} enables \textbf{warp-level synchronization}, avoiding the overhead of full block synchronization when only a subset of threads (a warp) is involved.
+    \item \textbf{Memory fence primitives} such as \texttt{\_\_threadfence\_block()}, \texttt{\_\_threadfence()}, and \texttt{\_\_threadfence\_system()} ensure visibility of a calling thread’s writes at different scopes (block, device, and system respectively).
+    \item Memory fences provide \textbf{visibility and ordering guarantees} but do not act as execution barriers; threads may reach these instructions at different times.
+    \item The traditional assumption of \textbf{lock-step warp execution} is no longer strictly valid in modern GPU architectures (e.g., Volta), requiring explicit synchronization even within warps.
+    \item Synchronization and memory consistency must be carefully managed to avoid \textbf{racing accesses} and ensure correctness in parallel GPU programs.
+\end{itemize}
+
+
+
+\section{Atomic Operations in CUDA}
+\label{sec:atomics}
+
+This section introduces \emph{atomic operations} in CUDA, which provide a mechanism for ensuring indivisible updates to shared data in the presence of concurrent thread execution. Atomics are particularly useful when multiple threads attempt to update the same memory location, such as in reductions or accumulations.
+
+\begin{ppexample}
+\ppemph{\\Motivating examples.}
+\begin{itemize}
+    \item Parallel reduction: Multiple threads accumulating values into a shared sum.
+    \item Global counters: Threads incrementing a shared counter (e.g., number of events processed).
+    \item Histogram computation: Multiple threads updating shared bins based on input data.
+\end{itemize}
+Naively performing these updates leads to race conditions and lost updates, motivating atomic operations.
+\end{ppexample}
+
+\subsection{What Are Atomic Operations?}
+
+\begin{ppdefn}
+\ppterm{\\Atomic operation} is an operation that executes as a single, indivisible step. Once a thread begins executing an atomic operation, no other thread can observe an intermediate state or interleave its own operation on the same memory location.
+\end{ppdefn}
+
+CUDA provides several atomic primitives, including:
+\begin{itemize}
+    \item \texttt{atomicAdd}
+    \item \texttt{atomicSub}
+    \item \texttt{atomicExch}
+    \item \texttt{atomicCAS} (compare-and-swap)
+    \item \texttt{atomicMin}, \texttt{atomicMax}
+\end{itemize}
+
+\begin{ppnote}
+\\The semantics of atomic operations in CUDA are similar to those in OpenMP: they guarantee atomicity of execution but do not inherently guarantee memory visibility across threads.
+\end{ppnote}
+
+\subsection{Basic Usage Example}
+
+\begin{ppprogram}{Using \texttt{atomicAdd} in CUDA}{prog:cuda-atomic-add}
+\begin{lstlisting}[language=C++]
+#include <cuda_runtime.h>
+#include <stdio.h>
+
+__global__ void kernel(int *counter) {
+    int tid = threadIdx.x;
+    if (tid < 100)
+        atomicAdd(counter, 1);
+}
+
+int main() {
+    int *d_counter;
+    int h_counter = 0;
+
+    cudaMalloc(&d_counter, sizeof(int));
+    cudaMemcpy(d_counter, &h_counter, sizeof(int), cudaMemcpyHostToDevice);
+
+    kernel<<<1, 256>>>(d_counter);
+
+    cudaMemcpy(&h_counter, d_counter, sizeof(int), cudaMemcpyDeviceToHost);
+    printf("Counter = %d\n", h_counter);
+
+    cudaFree(d_counter);
+    return 0;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\subsection{Atomicity and Execution Semantics}
+
+When a thread executes an atomic operation, the hardware ensures that the operation completes without interference from other threads. Even if the operation takes multiple cycles, it appears indivisible to other threads.
+
+\begin{ppkey}
+\\Atomic operations enforce \textbf{sequentialization} of accesses to the same memory location. If multiple threads attempt to perform atomic operations on the same address, these operations are executed one at a time.
+\end{ppkey}
+
+\subsubsection{Atomics within a Warp}
+
+\begin{ppkey}
+\textbf{\\Do atomic operations within a warp execute in parallel?}
+
+\textbf{Answer:} Not necessarily. If multiple threads in a warp perform atomic operations on the \emph{same shared memory location}, the operations are serialized. This breaks the typical lock-step execution intuition and results in reduced parallelism.
+\end{ppkey}
+
+\begin{ppnote}
+\\If each thread performs an atomic operation on \emph{distinct memory locations} (e.g., thread-local elements), then concurrent execution is possible without violating atomicity.
+\end{ppnote}
+
+\subsection{Performance Implications of Atomics}
+
+The latency of atomic operations depends heavily on the memory space they operate on.
+
+\begin{ppdefn}
+\\The \ppterm{latency of atomic operations} is the time required to complete an atomic instruction, which varies based on the underlying memory hierarchy.
+\end{ppdefn}
+
+\begin{ppkey}
+\begin{itemize}
+    \item Atomic operations on \textbf{shared memory} are significantly faster.
+    \item Atomic operations on \textbf{global memory} incur much higher latency.
+\end{itemize}
+\end{ppkey}
+
+\begin{ppnote}
+\\Shared memory is typically two orders of magnitude faster than global memory. Therefore, atomic operations should be applied on shared memory whenever possible for performance efficiency.
+\end{ppnote}
+
+\begin{pppitfall}
+\\Using atomic operations on global memory can significantly degrade performance due to both high latency and serialization of accesses across threads.
+\end{pppitfall}
+
+\subsection{Atomicity vs Memory Visibility}
+
+A common misconception is that atomic operations guarantee visibility of writes across threads.
+
+\begin{pppitfall}
+\textbf{\\Atomicity does not imply memory visibility.}
+
+Even if an atomic operation completes successfully, there is no guarantee that its result is immediately visible to other threads.
+\end{pppitfall}
+
+\begin{ppdefn}
+\\CUDA follows a \ppterm{relaxed memory consistency model}, meaning that writes performed by one thread may not be immediately visible to others unless explicitly synchronized.
+\end{ppdefn}
+
+\begin{ppnote}
+\\To ensure visibility of atomic updates across threads, additional synchronization mechanisms such as memory fences (e.g., \texttt{\_\_threadfence}) may be required.
+\end{ppnote}
+
+\subsection{When to Use Atomics}
+
+\begin{ppexample}
+\ppemph{\\Reduction example.} Consider multiple threads accumulating values into a shared variable:
+\begin{lstlisting}[language=C++]
+__shared__ int sum;
+
+atomicAdd(&sum, value);
+\end{lstlisting}
+Here, each thread safely contributes to the shared variable without causing data races.
+\end{ppexample}
+
+\begin{ppnote}
+\\Atomics are most useful when:
+\begin{itemize}
+    \item Multiple threads update a shared memory location
+    \item Implementing reductions or counters
+    \item Avoiding complex locking mechanisms
+\end{itemize}
+\end{ppnote}
+
+\subsection{Key Takeaways}
+
+\begin{itemize}
+    \item \textbf{Atomicity ensures correctness via serialization:} Atomic operations guarantee indivisible updates. When multiple threads access the \emph{same memory location}, hardware serializes these operations to prevent lost updates.
+    \item \textbf{Warp-level implications:} Even within a warp, atomic operations to the same address break lock-step parallelism and execute sequentially, reducing effective throughput.
+    \item \textbf{Contention determines performance:} Atomics on distinct memory locations allow parallel execution, while contention on a single address leads to serialization and performance degradation.
+    \item \textbf{Memory hierarchy impact:} Atomic operations on shared memory are significantly faster than on global memory; hence, algorithm design should favor shared memory accumulation whenever possible.
+    \item \textbf{Atomicity $\neq$ visibility:} CUDA’s relaxed memory model means atomic updates are not guaranteed to be immediately visible to other threads; explicit synchronization (e.g., \texttt{\_\_threadfence}) is required when visibility matters.
+\end{itemize}
+
+
+\subsection{Exercises}
+\begin{ppexercises}
+\ppexercise{Multiple threads execute \texttt{atomicAdd(\&x, 1)} on the same variable \texttt{x}. Explain why the final value is correct and what happens at the hardware level.}
+\textbf{Answer:} The atomic operation ensures each increment is indivisible. The hardware serializes accesses to \texttt{x}, allowing only one thread to update it at a time. Thus, no updates are lost, and the final value equals the total number of increments.
+\vspace{0.5em}
+\ppexercise{In a warp, each thread performs \texttt{atomicAdd(\&A[i], 1)} where \texttt{i} is unique per thread. Will execution be serialized? Explain.}
+\textbf{Answer:} No. Since each thread operates on a different memory location, there is no contention. Atomicity is preserved per thread, but operations can proceed in parallel without serialization.
+\vspace{0.5em}
+\ppexercise{Why are atomic operations on global memory significantly slower than on shared memory? Relate your answer to GPU architecture.}
+\textbf{Answer:} Global memory has high latency and involves traversal through the memory hierarchy and possible cache coherence mechanisms. Shared memory is on-chip and much faster, so atomic operations on shared memory complete significantly quicker.
+\vspace{0.5em}
+\ppexercise{Does a successful atomic operation guarantee visibility of the updated value to other threads? If not, what must be done?}
+\textbf{Answer:} No. Due to CUDA’s relaxed memory model, atomicity does not guarantee visibility. Memory fence instructions such as \texttt{\_\_threadfence} or synchronization primitives must be used to ensure visibility.
+\vspace{0.5em}
+\ppexercise{A kernel performs many atomic updates to a single global counter. Suggest a more efficient design and explain why it improves performance.}
+\textbf{Answer:} Use hierarchical reduction: threads accumulate results in shared memory within a block, then a single thread per block updates the global counter. This reduces contention on global memory and improves performance by leveraging fast shared memory.
+\end{ppexercises}
+
+
+
+\section{CUDA Streams}
+\label{sec:cuda-streams}
+
+CUDA streams enable overlapping of computation and memory operations, allowing better utilization of GPU resources. By default, all operations are executed sequentially in a single stream, which can lead to underutilization of the GPU.
+
+\begin{ppexample}
+\ppemph{\\Motivating examples.}
+\begin{itemize}
+    \item A program performs: copy data to GPU $\rightarrow$ run kernel $\rightarrow$ copy results back. If done sequentially, the GPU remains idle during memory transfers.
+    \item In batched workloads (e.g., processing multiple images), different batches can be processed in parallel using multiple streams.
+    \item Overlapping data transfer (H2D/D2H) with computation allows hiding memory latency and improving throughput.
+\end{itemize}
+\end{ppexample}
+
+\subsection{Sequential vs Asynchronous Execution}
+
+\begin{figure}[h]
+    \centering
+    \IfFileExists{media/cuda_streams_timeline.png}{
+        \includegraphics[width=0.85\textwidth]{media/cuda_streams_timeline.png}
+    }{
+        \fbox{\parbox{0.8\textwidth}{\centering Placeholder for CUDA streams timeline figure}}
+    }
+    \caption{Sequential vs asynchronous execution using CUDA streams. 
+    Sequential execution (top) processes memory transfers and kernels one after another. 
+    Asynchronous execution (bottom) overlaps transfers and computation across streams.}
+    \label{fig:cuda-streams}
+\end{figure}
+
+\begin{ppnote}
+\\ Figure~\ref{fig:cuda-streams} illustrates the key benefit of streams: \emph{overlap}. 
+Independent operations issued to different streams can execute concurrently, improving GPU utilization and reducing total execution time.
+\end{ppnote}
+
+\begin{ppkey}
+\\ Overlap is only possible when operations are independent and issued to different streams. Dependencies between operations enforce ordering even across streams.
+\end{ppkey}
+
+\subsection{Creating and Using Streams}
+
+\begin{ppprogram}{Creating and using CUDA streams}{prog:cuda-streams}
+\begin{lstlisting}[language=C++]
+cudaStream_t s1, s2;
+cudaStreamCreate(&s1);
+cudaStreamCreate(&s2);
+
+kernel1<<<grid, block, 0, s1>>>();
+kernel2<<<grid, block, 0, s2>>>();
+
+cudaStreamDestroy(s1);
+cudaStreamDestroy(s2);
+\end{lstlisting}
+\end{ppprogram}
+
+\subsection{Asynchronous Memory Transfers}
+
+\begin{ppprogram}{Using cudaMemcpyAsync}{prog:cuda-memcpy-async}
+\begin{lstlisting}[language=C++]
+cudaMemcpyAsync(d_A, h_A, size, cudaMemcpyHostToDevice, stream);
+kernel<<<grid, block, 0, stream>>>(d_A);
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppdefn}
+\ppterm{\\Asynchronous memory transfer:} \texttt{cudaMemcpyAsync} initiates a data transfer and returns immediately, allowing the CPU to enqueue further work. This enables overlap between memory transfers and kernel execution.
+\end{ppdefn}
+
+\begin{ppnote}
+\\ Unlike \texttt{cudaMemcpy}, which blocks the host until completion, \texttt{cudaMemcpyAsync} is non-blocking with respect to the host. The transfer is enqueued in the specified stream and may execute concurrently with operations in other streams.
+\end{ppnote}
+
+\begin{ppkey}
+\\ For true overlap:
+\begin{itemize}
+    \item Host memory must be \emph{pinned (page-locked)}.
+    \item Operations must be issued to non-default streams.
+\end{itemize}
+Otherwise, the transfer may behave synchronously.
+\end{ppkey}
+
+\begin{pppitfall}
+\\ Using \texttt{cudaMemcpyAsync} alone does not guarantee concurrency. Without pinned memory or proper stream usage, execution may still be serialized.
+\end{pppitfall}
+
+\subsection{Stream Synchronization}
+
+\begin{ppdefn}
+\ppterm{\\Stream synchronization} using \texttt{cudaStreamSynchronize(stream)} blocks the host until all previously issued operations in that stream complete.
+\end{ppdefn}
+
+\begin{ppprogram}{Stream synchronization example}{prog:cuda-stream-sync}
+\begin{lstlisting}[language=C++]
+kernel<<<grid, block, 0, stream>>>(d_A);
+cudaStreamSynchronize(stream);
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}
+\\ \texttt{cudaStreamSynchronize} ensures that all operations (kernels, memory copies) issued to the given stream are completed before the host proceeds. This is essential when results produced on the GPU are needed by the CPU.
+\end{ppnote}
+
+\begin{ppkey}
+\\ \texttt{cudaStreamSynchronize} is \emph{stream-specific}, unlike \texttt{cudaDeviceSynchronize}, which blocks for all GPU work. This allows fine-grained control over dependencies and avoids unnecessary global synchronization.
+\end{ppkey}
+
+\begin{pppitfall}
+\\ Overusing \texttt{cudaStreamSynchronize} can reduce concurrency by forcing unnecessary waiting. It should only be used when results are required before proceeding.
+\end{pppitfall}
+
+\subsection{Key Takeaways}
+
+\begin{itemize}
+    \item CUDA streams enable concurrent execution of independent operations.
+    \item Default stream execution is sequential and may underutilize the GPU.
+    \item \texttt{cudaMemcpyAsync} enables overlapping data transfer with computation.
+    \item True overlap requires pinned memory and non-default streams.
+    \item \texttt{cudaStreamSynchronize} provides fine-grained synchronization at the stream level.
+\end{itemize}
+
+\subsection{Exercises}
+
+\begin{ppexercises}
+\ppexercise{Explain why sequential execution of memory transfer and kernel execution leads to underutilization of the GPU.}
+\textbf{Answer:} When operations are executed sequentially, the GPU remains idle during memory transfers and the CPU waits during kernel execution, preventing overlap and reducing overall utilization.
+\vspace{0.5em}
+\ppexercise{What conditions must be satisfied for overlapping data transfer and computation to occur?}
+\textbf{Answer:} Host memory must be pinned (page-locked), and operations must be issued to non-default streams. Without these, execution may remain serialized.
+\vspace{0.5em}
+\ppexercise{How does \texttt{cudaMemcpyAsync} differ from \texttt{cudaMemcpy}?}
+\textbf{Answer:} \texttt{cudaMemcpyAsync} is non-blocking with respect to the host and allows further work to be enqueued, whereas \texttt{cudaMemcpy} blocks the host until the transfer is complete.
+\vspace{0.5em}
+\ppexercise{What is the role of \texttt{cudaStreamSynchronize}, and how does it differ from \texttt{cudaDeviceSynchronize}?}
+\textbf{Answer:} \texttt{cudaStreamSynchronize} blocks the host until all operations in a specific stream are complete, while \texttt{cudaDeviceSynchronize} waits for all GPU work across all streams.
+\vspace{0.5em}
+\ppexercise{Why might a program using multiple streams still exhibit serialized execution?}
+\textbf{Answer:} Serialization can occur due to dependencies between operations, use of default stream, lack of pinned memory, or insufficient hardware resources to support concurrent execution.
+\end{ppexercises}
+
+
+
+\section{Matrix Multiplication on CPU and GPU}
+\label{sec:matrix-multiplication}
+
+Matrix multiplication is a fundamental operation in high-performance computing, forming the basis of many applications in scientific computing, machine learning, and computer graphics.
+
+\subsection{Problem Definition}
+
+Given matrices:
+\[
+A \in \mathbb{R}^{N \times K}, \quad
+B \in \mathbb{R}^{K \times M}, \quad
+C \in \mathbb{R}^{N \times M}
+\]
+
+we compute:
+\[
+C[i][j] = \sum_{p=0}^{K-1} A[i][p] \cdot B[p][j]
+\]
+
+\begin{ppnote}
+\\Each output element \( C[i][j] \) is the dot product of row \( i \) of \( A \) and column \( j \) of \( B \).
+\end{ppnote}
+
+\begin{ppkey}
+\\Matrix multiplication is compute-intensive but performance is largely determined by memory access patterns and data reuse.
+\end{ppkey}
+
+% =========================================================
+\subsection{Sequential (Host) Implementation}
+
+\begin{ppprogram}{Sequential matrix multiplication}{prog:mm-seq}
+\begin{lstlisting}[language=C++]
+for (int i = 0; i < n; i++)
+    for (int p = 0; p < k; p++) {
+        float a_ip = A[i*k + p];
+        for (int j = 0; j < m; j++)
+            C[i*m + j] += a_ip * B[p*m + j];
+    }
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}
+\\This loop ordering improves locality by reusing \( A[i][p] \) across the inner loop.
+\end{ppnote}
+
+\begin{pppitfall}
+\\The sequential algorithm fundamentally lacks parallelism and cannot exploit modern hardware effectively:
+\begin{itemize}
+    \item Only a single core performs all computations, limiting scalability
+    \item Performance is bounded by CPU throughput regardless of problem size
+    \item Limited ability to hide memory latency compared to GPUs
+\end{itemize}
+Thus, even though simple, it does not scale for large matrices.
+\end{pppitfall}
+
+\begin{figure}[h]
+    \centering
+    \IfFileExists{media/mm_seq.png}{
+        \includegraphics[width=0.6\textwidth]{media/mm_seq.png}
+    }{
+        \fbox{\parbox{0.7\textwidth}{\centering Sequential matrix multiplication: one thread computing all elements with repeated memory access}}
+    }
+    \caption{Sequential CPU matrix multiplication.}
+\end{figure}
+
+\subsection{Shared-Memory Parallelism with OpenMP}
+
+\begin{ppdefn}
+\ppterm{\\OpenMP} is a shared-memory parallel programming model that enables multi-threaded execution using compiler directives.
+\end{ppdefn}
+
+\begin{ppprogram}{OpenMP matrix multiplication}{prog:mm-openmp}
+\begin{lstlisting}[language=C++]
+#pragma omp parallel for collapse(2)
+for (int i = 0; i < n; i++)
+    for (int j = 0; j < m; j++) {
+        float sum = 0.0f;
+        for (int p = 0; p < k; p++)
+            sum += A[i*k + p] * B[p*m + j];
+        C[i*m + j] = sum;
+    }
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}
+\\The \texttt{collapse(2)} clause increases parallelism by distributing both row and column computations across threads.
+\end{ppnote}
+
+\begin{pppitfall}
+\\The OpenMP approach is limited by CPU architecture:
+\begin{itemize}
+    \item Memory bandwidth becomes a bottleneck with many threads
+    \item Limited scalability due to small number of CPU cores
+    \item Cache contention reduces efficiency
+\end{itemize}
+Thus, performance gains plateau quickly compared to GPU implementations.
+\end{pppitfall}
+
+\begin{figure}[h]
+    \centering
+    \IfFileExists{media/mm_openmp.png}{
+        \includegraphics[width=0.6\textwidth]{media/mm_openmp.png}
+    }{
+        \fbox{\parbox{0.7\textwidth}{\centering OpenMP matrix multiplication: multiple CPU threads computing different output elements in parallel}}
+    }
+    \caption{OpenMP parallel matrix multiplication.}
+\end{figure}
+
+\begin{ppnote}
+\\While OpenMP exploits CPU parallelism, GPUs offer significantly higher parallelism and memory bandwidth.
+\end{ppnote}
+
+\subsection{Tiled OpenMP Implementation}
+
+To further improve CPU performance, we can apply \emph{tiling} (also called blocking) to the OpenMP implementation.
+
+\begin{ppnote}
+\\Tiling improves cache locality by ensuring that sub-blocks of matrices fit into cache, reducing repeated memory accesses.
+\end{ppnote}
+
+\begin{ppprogram}{Tiled OpenMP matrix multiplication}{prog:mm-openmp-tiled}
+\begin{lstlisting}[language=C++]
+for (int ii = 0; ii < n; ii += TILE)
+    for (int jj = 0; jj < m; jj += TILE)
+        for (int pp = 0; pp < k; pp += TILE)
+
+#pragma omp parallel for collapse(2)
+for (int i = ii; i < min(ii + TILE, n); i++)
+    for (int j = jj; j < min(jj + TILE, m); j++) {
+        float sum = C[i*m + j];
+        for (int p = pp; p < min(pp + TILE, k); p++)
+            sum += A[i*k + p] * B[p*m + j];
+        C[i*m + j] = sum;
+    }
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppkey}
+\\Tiling reduces cache misses by reusing sub-blocks of \( A \) and \( B \) while they remain in fast cache memory.
+\end{ppkey}
+
+\begin{pppitfall}
+\\While tiling improves locality, limitations remain:
+\begin{itemize}
+    \item Still constrained by CPU memory bandwidth
+    \item Cache size limits tile dimensions
+    \item Parallelism remains limited by CPU core count
+\end{itemize}
+Thus, even optimized CPU implementations cannot match GPU throughput.
+\end{pppitfall}
+
+\begin{figure}[h]
+    \centering
+    \IfFileExists{media/mm_openmp_tiled.png}{
+        \includegraphics[width=0.6\textwidth]{media/mm_openmp_tiled.png}
+    }{
+        \fbox{\parbox{0.7\textwidth}{\centering Tiled OpenMP: computation performed on cache-resident blocks to improve locality}}
+    }
+    \caption{Tiled OpenMP matrix multiplication using cache blocking.}
+\end{figure}
+
+\subsection{Naive CUDA Implementation}
+
+\begin{ppprogram}{Naive CUDA kernel}{prog:mm-naive}
+\begin{lstlisting}[language=C++]
+__global__ void kernel_naive(
+    const float *A,
+    const float *B,
+    float *C,
+    int n, int m, int k)
+{
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (row >= n || col >= m) return;
+
+    float acc = 0.f;
+    for (int p = 0; p < k; p++)
+        acc += A[row*k + p] * B[p*m + col];
+
+    C[row*m + col] += acc;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{pppitfall}
+\\The naive CUDA algorithm suffers from inherent inefficiencies:
+\begin{itemize}
+    \item No data reuse across threads
+    \item Redundant global memory accesses
+    \item Memory bandwidth becomes the limiting factor
+\end{itemize}
+Thus, despite massive parallelism, performance remains suboptimal.
+\end{pppitfall}
+
+\begin{figure}[h]
+    \centering
+    \IfFileExists{media/mm_cuda_naive.png}{
+        \includegraphics[width=0.6\textwidth]{media/mm_cuda_naive.png}
+    }{
+        \fbox{\parbox{0.7\textwidth}{\centering Naive CUDA: each thread computes one output element with repeated global memory access}}
+    }
+    \caption{Naive CUDA matrix multiplication.}
+\end{figure}
+
+\subsection{Tiled CUDA Implementation (Shared Memory)}
+
+\begin{ppdefn}
+\ppterm{\\Tiling} divides computation into smaller blocks to exploit data reuse using shared memory.
+\end{ppdefn}
+
+\begin{ppprogram}{Tiled CUDA kernel}{prog:mm-tiled}
+\begin{lstlisting}[language=C++]
+__global__ void kernel_tiled(
+    const float *A,
+    const float *B,
+    float *C,
+    int n, int m, int k)
+{
+    __shared__ float sA[TILE][TILE];
+    __shared__ float sB[TILE][TILE];
+
+    int row = blockIdx.y * TILE + threadIdx.y;
+    int col = blockIdx.x * TILE + threadIdx.x;
+
+    float acc = 0.f;
+
+    for (int ph = 0; ph < (k + TILE - 1) / TILE; ph++) {
+
+        int aCol = ph * TILE + threadIdx.x;
+        int bRow = ph * TILE + threadIdx.y;
+
+        sA[threadIdx.y][threadIdx.x] =
+            (row < n && aCol < k) ? A[row*k + aCol] : 0.f;
+
+        sB[threadIdx.y][threadIdx.x] =
+            (bRow < k && col < m) ? B[bRow*m + col] : 0.f;
+
+        __syncthreads();
+
+        for (int t = 0; t < TILE; t++)
+            acc += sA[threadIdx.y][t] * sB[t][threadIdx.x];
+
+        __syncthreads();
+    }
+
+    if (row < n && col < m)
+        C[row*m + col] += acc;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppkey}
+\\Tiling enables reuse of data in shared memory, drastically reducing global memory accesses.
+\end{ppkey}
+
+\begin{pppitfall}
+\\Tiling introduces constraints:
+\begin{itemize}
+    \item Requires correct synchronization
+    \item Limited by shared memory size
+    \item More complex implementation
+\end{itemize}
+\end{pppitfall}
+
+\begin{figure}[h]
+    \centering
+    \IfFileExists{media/mm_cuda_tiled.png}{
+        \includegraphics[width=0.6\textwidth]{media/mm_cuda_tiled.png}
+    }{
+        \fbox{\parbox{0.7\textwidth}{\centering Tiled CUDA: shared memory tiles reused across threads to reduce global memory access}}
+    }
+    \caption{Tiled CUDA matrix multiplication.}
+\end{figure}
+
+\subsection{Comparison of Approaches}
+
+\begin{itemize}
+    \item \textbf{Sequential:} Single-core execution, no parallelism
+    \item \textbf{OpenMP:} Multi-core CPU parallelism, limited scalability
+    \item \textbf{Tiled OpenMP:} Improves cache locality but still limited by CPU architecture
+    \item \textbf{Naive CUDA:} High parallelism but memory inefficient
+    \item \textbf{Tiled CUDA:} Optimized using shared memory and reuse
+\end{itemize}
+
+\subsection{Key Takeaways}
+
+\begin{itemize}
+    \item Matrix multiplication performance depends heavily on memory access patterns.
+    \item Parallelism alone does not guarantee high performance.
+    \item OpenMP provides limited gains due to hardware constraints.
+    \item GPUs require memory optimization to reach full performance.
+    \item Tiling is the key technique for efficient GPU matrix multiplication.
+\end{itemize}
+
+\subsection{Exercises}
+
+\begin{ppexercises}
+\ppexercise{Why does the naive CUDA implementation remain memory-bound?}
+\textbf{Answer:} Because each thread repeatedly loads data from global memory without reuse.
+\vspace{0.5em}
+\ppexercise{How does OpenMP improve over the sequential version?}
+\textbf{Answer:} It distributes independent computations across CPU cores, enabling parallel execution.
+\vspace{0.5em}
+\ppexercise{What is the main advantage of tiling in CUDA?}
+\textbf{Answer:} It enables data reuse through shared memory, reducing global memory traffic.
+\vspace{0.5em}
+\ppexercise{Why is synchronization required in tiled kernels?}
+\textbf{Answer:} To ensure all threads complete loading shared memory before computation begins.
+\vspace{0.5em}
+\ppexercise{Compare GPU and CPU parallelism for matrix multiplication.}
+\textbf{Answer:} CPUs offer limited parallelism with fewer cores, while GPUs provide massive parallelism and higher memory bandwidth, enabling significantly better performance when optimized.
+\end{ppexercises}
+
+
+
+\section*{References}
+\addcontentsline{toc}{section}{References}
+
+\begingroup
+\hypersetup{hidelinks}
+
+\begin{enumerate}
+    \item \textbf{Lecture Source:} The content of this chapter is based on the slides and lecture by Prof.~Subodh Vishnu Sharma, Department of Computer Science and Engineering, IIT Delhi.
+
+    \item \textbf{Course Material:} Subodh Kumar. \emph{Introduction to Parallel Programming}. IIT Delhi, 2024.
+
+    \item \textbf{Documentation:} NVIDIA Corporation. \emph{CUDA Programming Guide}.\\
+    \href{https://docs.nvidia.com/cuda/cuda-programming-guide/index.html}{https://docs.nvidia.com/cuda/cuda-programming-guide/index.html}
+\end{enumerate}
+
+\endgroup
+
+
+\section*{Submission Details}
+\addcontentsline{toc}{section}{Submission Details}
+
+\noindent
+\textbf{Submitted by:} Rishabh Narayanan\\
+\textbf{Entry Number:} 2023CS10577\\
+\textbf{Work Done Collaboratively:} No
