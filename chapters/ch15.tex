@@ -1,0 +1,1685 @@
+% chap15.tex
+% Lecture 15 — CUDA: Architecture, Programming Model, and Performance
+% COL380: Parallel & Distributed Programming · IIT Delhi · Subodh Sharma · March 2026
+\chapter{CUDA Programming}
+\label{ch:cuda-arch}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{GPU Architecture Overview}
+\label{sec:gpu-arch}
+
+A CUDA program runs on two physically separate processors: the \ppterm{host}
+(CPU) and the \ppterm{device} (GPU). These two components maintain independent
+address spaces. Memory resident on one side is not directly accessible from
+the other without explicit data transfer calls issued by the programmer. The device executes \ppterm{Kernel}, a GPU function launched from the host and executed in parallel by many threads.
+
+\begin{ppkey} 
+The host orchestrates the entire computation: it allocates memory on both
+sides, copies data to the device, launches kernel functions, and retrieves
+results. The device executes the compute-intensive kernel code concurrently
+across thousands of threads.
+\end{ppkey}
+
+
+
+\subsection{Host and Device}
+\label{ssec:host-device-overview}
+
+The \ppterm{host} is a conventional CPU system, optimised for low latency.
+It has a small number of powerful cores, large caches, and full support for
+branch prediction and out-of-order execution. Within a CUDA program, the
+programmer writes host code (standard C/C++ executed on the CPU) alongside
+device code (kernel functions executed on the GPU) inside the same source
+file, saved with the \texttt{.cu} extension. The NVIDIA compiler
+\texttt{nvcc} separates the two: device code is compiled into a GPU binary,
+and host code is forwarded to the system C++ compiler (typically GCC).
+
+The \ppterm{device} (GPU) is a throughput-optimised processor. A modern GPU
+contains thousands of simpler cores organised into \ppterm{Streaming
+Multiprocessors} (SMs). Rather than minimising the latency of any individual
+thread, the GPU hides latency by maintaining a large pool of ready threads and
+switching to a new warp the moment a running warp stalls waiting for memory.
+
+\begin{ppnote} 
+Throughout this chapter the words \emph{host} and \emph{device} are
+  used consistently to mean CPU and GPU respectively, following
+  standard CUDA terminology
+\end{ppnote}
+
+\subsection{Thread Hierarchy}
+\label{ssec:thread-hierarchy}
+
+CUDA organises threads into a three-level logical hierarchy, from finest to
+coarsest:
+
+\begin{itemize}
+  \item \ppterm{Thread} --- the smallest unit of execution. Each thread runs
+    an instance of the kernel with its own private registers and local
+    variables.
+  \item \ppterm{Warp} --- a group of 32 threads that execute the same
+    instruction simultaneously on the SM's functional units. The warp is the
+    fundamental hardware scheduling unit (SIMT model, discussed in
+    Section~\ref{ssec:warps}).
+  \item \ppterm{Thread Block (TB)} --- a programmer-visible group of up to
+    1024 threads. Threads within a block share fast on-chip
+    \ppinline{\_\_shared\_\_} memory and may synchronise with
+    \ppinline{\_\_syncthreads()}. A thread block always executes on a single SM.
+  \item \ppterm{Grid} --- the collection of all thread blocks launched by a
+    single kernel call. Blocks within a grid are independent and may execute
+    in any order on any available SM.
+\end{itemize}
+
+\subsection{Streaming Multiprocessor (SM)}
+\label{ssec:sm}
+
+An SM is the fundamental physical execution unit inside a GPU. Each SM
+contains:
+
+\begin{itemize}
+  \item \textbf{CUDA Cores} --- integer and floating-point arithmetic units.
+  \item \textbf{Warp Schedulers} --- select a ready warp each clock cycle and
+    issue its instruction to all 32 cores simultaneously.
+  \item \textbf{Register File} --- large, per-thread fast storage
+    (${\approx}65\,536$ registers per SM), shared among all resident threads.
+  \item \textbf{Shared Memory / L1 Cache} --- on-chip SRAM, typically
+    $48$--$164\,\text{KB}$ per SM, shared among all threads in a resident
+    block.
+\end{itemize}
+
+\subsection{The GigaThread Scheduler}
+\label{ssec:gigathread}
+
+The \ppterm{GigaThread Engine} is the GPU's global scheduler. When a kernel
+is launched, the host submits a grid of thread blocks to the GigaThread
+Engine, which distributes those blocks across all available SMs as they
+become free.
+
+\begin{ppkey}
+Thread blocks in a grid are \emph{completely independent}. There is no
+guaranteed ordering between blocks, and you cannot synchronise across blocks
+within a single kernel launch. This is intentional: it allows the GigaThread
+Scheduler to map blocks to any SM in any order, enabling the same binary to
+scale transparently across GPUs with different SM counts.
+\end{ppkey}
+
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{CUDA Basics --- Kernels}
+\label{sec:cuda-kernels}
+
+A \ppterm{kernel} is a C/C++ function that executes on the GPU. It is marked
+with the \ppinline{\_\_global\_\_} qualifier and \emph{must} return
+\ppinline{void}. When called from the host using the triple-chevron
+\ppinline{<<<>>>} syntax, the CUDA runtime launches thousands of copies of
+the function concurrently --- one per thread --- each uniquely identified by
+a set of built-in index variables.
+
+\subsection{The CUDA Programming Model:Heterogeneous Execution}
+
+A CUDA application contains both host code (ordinary C/C++ compiled by
+GCC) and device code (GPU kernels compiled by NVCC).  The overall
+execution flow is:
+
+\begin{enumerate}
+  \item Host initialises data in CPU (host) memory.
+  \item Host allocates GPU (device) memory with \ppinline{cudaMalloc}.
+  \item Host copies input data from host to device with \\
+        \ppinline{cudaMemcpy(..., cudaMemcpyHostToDevice)}.
+  \item Host \emph{launches} the kernel asynchronously using the
+        chevron syntax \ppinline{kernel<<<grid, block>>>(...)}; control
+        returns immediately to the host.
+  \item Host performs any CPU-side work that does not depend on the
+        GPU result.
+  \item Host calls \ppinline{cudaDeviceSynchronize()} to block until
+        the GPU has finished.
+  \item The host copies results with \\
+ \ppinline{cudaMemcpy(..., cudaMemcpyDeviceToHost)}.
+  \item Host frees device memory with \ppinline{cudaFree}.
+\end{enumerate}
+
+Step 4 being \emph{asynchronous} is crucial: the GPU works in parallel
+with the CPU while the CPU continues its own computation.
+\ppinline{cudaDeviceSynchronize()} is the explicit rendezvous point.
+
+\subsection{Built-in Index Variables}
+\label{ssec:builtin-vars}
+
+CUDA provides four read-only built-in variables available inside every kernel:
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{CUDA built-in index variables.}
+\label{tab:builtin-vars}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+\textbf{Variable} & \textbf{Meaning} \\
+\midrule
+\ppinline{threadIdx.x} / \ppinline{.y} / \ppinline{.z}
+  & Thread's local index within its block ($0 \ldots \texttt{blockDim}-1$) \\
+\ppinline{blockIdx.x}  / \ppinline{.y} / \ppinline{.z}
+  & Block's index within the grid ($0 \ldots \texttt{gridDim}-1$) \\
+\ppinline{blockDim.x}  / \ppinline{.y} / \ppinline{.z}
+  & Number of threads per block in each dimension \\
+\ppinline{gridDim.x}   / \ppinline{.y} / \ppinline{.z}
+  & Number of blocks in the grid in each dimension \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Global Thread Index Formula}
+\label{ssec:global-index}
+
+For a 1D grid, the globally unique index assigned to each thread is:
+
+\[
+  i \;=\; \texttt{blockIdx.x} \times \texttt{blockDim.x}
+          \;+\; \texttt{threadIdx.x}
+\]
+
+\begin{ppexample}
+With \ppinline{blockIdx.x = 2}, \ppinline{blockDim.x = 256}, and
+\ppinline{threadIdx.x = 10}:
+\[
+  i = 2 \times 256 + 10 = 522
+\]
+This thread is responsible for processing element $522$ of the input array.
+\end{ppexample}
+
+For a two-dimensional grid (used for matrices and images):
+\begin{align*}
+  \text{row} &= \texttt{blockIdx.y} \times \texttt{blockDim.y}
+                + \texttt{threadIdx.y}, \\
+  \text{col} &= \texttt{blockIdx.x} \times \texttt{blockDim.x}
+                + \texttt{threadIdx.x}.
+\end{align*}
+
+\subsection{The Boundary Guard \texttt{if (i < N)}}
+\label{ssec:boundary-guard}
+
+The total number of launched threads equals \textit{blocks} $\times$
+\textit{threads\_per\_block}, always rounded up to a whole multiple of the
+block size. When $N$ is not perfectly divisible by the block size, the last
+block contains surplus threads with no corresponding array element. These
+must be silenced with an explicit bounds check:
+
+\begin{ppprogram}{Vector addition kernel with boundary guard}{prog:vec-add-guard}
+\begin{lstlisting}[language=C++]
+__global__ void vector_add(const float *A, const float *B,
+                           float *C, int N)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) /* GUARD: skip out-of-bounds threads */
+        C[i] = A[i] + B[i];
+}
+
+/* Example: N=1000, block=256 -> 4 blocks -> 1024 threads.
+   Threads 1000..1023 are launched but do nothing (guard fires). */
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{pppitfall}
+Without \ppinline{if (i < N)}, surplus threads write to memory locations
+beyond the allocated array. The GPU does \emph{not} raise a segmentation
+fault --- execution continues silently and data is corrupted. Always include
+the bounds check.
+\end{pppitfall}
+
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Device Qualifiers: \texttt{\_\_global\_\_}, \texttt{\_\_device\_\_}, \texttt{\_\_host\_\_}}
+\label{sec:device-qualifiers}
+
+CUDA extends C++ with three \ppterm{execution space qualifiers} that instruct
+\texttt{nvcc} where a function is compiled, where it resides, and from where
+it may be called. Every kernel and GPU helper function must carry the
+appropriate qualifier.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{CUDA function execution space qualifiers.}
+\label{tab:qualifiers}
+
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{6pt}
+
+\begin{tabularx}{\textwidth}{
+|>{\raggedright\arraybackslash}X
+|c
+|c
+|c
+|>{\raggedright\arraybackslash}X|}
+\hline
+
+\textbf{Qualifier} & \textbf{Runs on} & \textbf{Called from} &
+\textbf{Return type} & \textbf{Use case} \\
+\hline
+
+\ppinline{\_\_global\_\_}
+& Device (GPU) & Host (CPU) & must be \ppinline{void}
+& Kernel entry point, launched with \ppinline{<<<>>>} \\
+\hline
+
+\ppinline{\_\_device\_\_}
+& Device (GPU) & Device only & any type
+& GPU helper functions called within a kernel \\
+\hline
+
+\ppinline{\_\_host\_\_}
+& Host (CPU) & Host only & any type
+& Standard C++ (default; qualifier optional) \\
+\hline
+
+\ppinline{\_\_host\_\_ \_\_device\_\_}
+& Both & Both & any type
+& Dual-compiled math utilities (\ppinline{clamp}, \ppinline{lerp}, etc.) \\
+\hline
+
+\end{tabularx}
+\end{table}
+
+\subsection{The \texttt{\_\_global\_\_} Qualifier}
+\label{ssec:global-qualifier}
+
+The \ppinline{\_\_global\_\_} qualifier defines a \ppterm{kernel} --- the
+primary entry point for parallel execution on the GPU. Kernels execute on
+the device but are invoked from host code using the triple-chevron syntax.
+Architecturally, a kernel launch is an \emph{asynchronous} remote procedure
+call: the host thread fires the request across the PCIe bus and returns
+immediately, without waiting for the GPU to finish.
+
+\begin{ppnote}
+Kernels must return \ppinline{void}. Because a kernel executes as thousands
+of concurrent threads simultaneously, there is no single value to pass back
+to the host caller. Results are communicated by writing to device memory
+pointer arguments, which are then copied back via \ppinline{cudaMemcpy}.
+\end{ppnote}
+
+\subsection{The \texttt{\_\_device\_\_} Qualifier}
+\label{ssec:device-qualifier}
+
+The \ppinline{\_\_device\_\_} qualifier marks a function as a GPU helper ---
+it lives and executes entirely on the device and can only be called from other
+device-side code (another kernel or \ppinline{\_\_device\_\_} function).
+Calling a \ppinline{\_\_device\_\_} function from the host is a compile-time
+error. Because both code and data already reside in GDRAM, these calls incur
+no PCIe overhead.
+
+\subsection{The \texttt{\_\_host\_\_} Qualifier}
+\label{ssec:host-qualifier}
+
+The \ppinline{\_\_host\_\_} qualifier is the default for any function not
+annotated with a CUDA prefix. It marks standard CPU code responsible for
+orchestrating the parallel application: allocating memory, transferring data,
+and launching kernels.
+
+
+\begin{ppnote}
+\ppinline{\_\_host\_\_} is the default qualifier; omitting any qualifier
+  is equivalent to writing \ppinline{\_\_host\_\_}.
+\end{ppnote}
+
+\subsection{Dual-Compiled Helpers: \texttt{\_\_host\_\_ \_\_device\_\_}}
+\label{ssec:dual-compiled}
+
+When the two qualifiers are combined, \texttt{nvcc} produces two separate
+binaries of the same function --- one for the CPU and one for the GPU.
+This is useful for small math utilities such as \ppinline{clamp} or
+\ppinline{lerp} that are needed in both contexts.
+
+\begin{ppprogram}{All four qualifier variants illustrated}{prog:qualifiers}
+\begin{lstlisting}[language=C++]
+/* Device helper: lives on GPU, callable only from GPU code */
+__device__ float clamp(float val, float lo, float hi) {
+    return fmaxf(lo, fminf(hi, val));
+}
+
+/* Kernel: called from host via <<<>>>, runs on GPU */
+__global__ void processData(float *data, int N) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N)
+        data[i] = clamp(data[i], 0.0f, 1.0f);  /* calls __device__ */
+}
+
+/* Dual-compiled helper: usable on both CPU and GPU */
+__host__ __device__ float lerp(float a, float b, float t) {
+    return a + t * (b - a);
+}
+
+/* Standard host function (implicit __host__) */
+void setup() { /* runs on CPU */ }
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{pppitfall}
+\ppinline{\_\_global\_\_} kernels cannot call other \ppinline{\_\_global\_\_}
+kernels directly (except via CUDA Dynamic Parallelism on Compute Capability
+3.5+). A \ppinline{\_\_device\_\_} function cannot be called from host code.
+Both violations are compile-time errors detected by \texttt{nvcc}.
+\end{pppitfall}
+
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Variable Qualifiers and the Memory Hierarchy}
+\label{sec:variable-qualifiers}
+
+Variables in CUDA carry qualifiers that control their physical storage
+location, access latency, scope, and lifetime. Understanding which memory
+space your data occupies is one of the most critical factors for both
+correctness and performance.
+
+\subsection{\texttt{\_\_shared\_\_} -- Shared Memory}
+\label{ssec:shared-memory}
+
+\begin{lstlisting}[language=C++]
+__shared__ float tile[256];
+\end{lstlisting}
+
+Resides on-chip in the SM's SRAM. L1 data cache and shared memory occupy same physical SRAM and this split is software configurable.
+Scope: all threads in the same block only.
+Lifetime: block lifetime (allocated at block start, freed at block end).
+Latency: very low (${\sim}5$ cycles).
+Capacity: typically
+$48$--$164\,\text{KB}$ per SM, shared among all blocks resident on that SM
+simultaneously.
+
+Because shared memory is scarce, the programmer explicitly decides what data
+to stage there. It is the basis of \ppterm{tiling} optimisations that reduce
+expensive GDRAM traffic (covered in the next lecture).
+
+\begin{pppitfall}
+Shared memory is local to a block. Any updation in these are not directly visible to other blocks. Cross-block communication must go through global
+device memory GDRAM.
+\end{pppitfall}
+
+\subsection{\texttt{\_\_device\_\_} --- Global Device Memory (GDRAM)}
+\label{ssec:device-memory}
+
+\begin{lstlisting}[language=C++]
+__device__ float d_globalCounter;
+\end{lstlisting}
+
+Resides off-chip in the GPU's GDRAM.
+Scope: all threads in all blocks.
+Lifetime: entire application.
+Latency: high (${\sim}600$ cycles uncached).
+Capacity: several GB on a modern GPU. Dynamically-sized arrays are allocated
+from the host via \ppinline{cudaMalloc}.
+
+\begin{ppnote}
+The \ppinline{\_\_device\_\_} qualifier serves two distinct roles in CUDA.
+As a \emph{function} qualifier it marks a GPU helper
+(Section~\ref{ssec:device-qualifier}). As a \emph{variable} qualifier it
+places a variable in global GDRAM with application-lifetime scope. Context
+makes it clear which meaning applies.
+\end{ppnote}
+
+\subsection{\texttt{\_\_constant\_\_} --- Constant Memory}
+\label{ssec:constant-memory}
+
+\begin{lstlisting}[language=C++]
+__constant__ float d_coeffs[64];
+\end{lstlisting}
+
+Resides off-chip in a dedicated constant memory region backed by a read-only
+cache. This is Read-only from device code and written by the host.
+Scope: all threads.
+Lifetime: entire application.
+Capacity: $64\,\text{KB}$ on most architectures.
+
+Latency is very low (${\sim}1$ cycle) when all threads in a warp read the \emph{same} address (the hardware broadcasts one fetch to all 32 threads
+simultaneously). When threads read \emph{different} addresses the accesses
+are serialised and the latency advantage is lost.
+
+\begin{ppnote}
+Constant memory is best suited for read-only values that are uniform across
+threads in a warp: filter coefficients, physical constants, small lookup
+tables. Initialise it from host code before launching the kernel:
+\ppinline{cudaMemcpyToSymbol(d\_coeffs, h\_coeffs, 64*sizeof(float))}.
+\end{ppnote}
+
+\subsection{Registers --- Per-thread Private Storage}
+\label{ssec:registers}
+
+Local variables declared inside a kernel with no qualifier are stored in the
+SM's register file.
+Scope: single thread. 
+Lifetime: thread lifetime.
+Latency: effectively zero (same cycle). The SM has a fixed register file of
+${\approx}65\,536$ registers.
+
+\subsection{Code Example --- Using All Three Variable Qualifiers}
+\label{ssec:var-code-example}
+
+\begin{ppprogram}{Kernel demonstrating all three variable qualifiers}{prog:var-qualifiers}
+\begin{lstlisting}[language=C]
+__device__ float d_globalCounter;
+__constant__ float d_coeffs[64];
+
+__global__ void myKernel(float *data, int n) {
+    __shared__ float tile[256]; 
+    
+    int tx = threadIdx.x;
+    int idx = blockIdx.x * blockDim.x + tx;
+
+    if (idx < n && tx < 256) {
+        tile[tx] = data[idx];
+    }
+    
+    __syncthreads(); 
+
+    if (idx < n && tx < 64) {
+        data[idx] = tile[tx] * d_coeffs[tx];
+    } else if (idx < n) {
+        data[idx] = tile[tx]; 
+    }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppkey}
+After writing to \ppinline{\_\_shared\_\_} memory, threads within the same
+block are not guaranteed to see each other's writes immediately.
+\ppinline{\_\_syncthreads()} is a block-level barrier that pauses every
+thread at that point until \emph{all} threads in the block have arrived.
+Only then do they all proceed. Omitting it is a race condition that produces
+non-deterministic results --- one of the most common CUDA bugs.
+\end{ppkey}
+
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Kernel Invocation Syntax}
+\label{sec:invocation}
+
+Kernels are launched from host code using CUDA's \ppterm{triple-chevron}
+syntax. The two required arguments inside the chevrons define the execution
+configuration:
+
+\begin{lstlisting}[language=C++]
+kernel_name<<<gridDim, blockDim>>>(arg1, arg2, ...);
+\end{lstlisting}
+gridDim here specifies the number of blocks (1D, 2D, or 3D).
+blockDim specifies threads per block.
+Total number of threads launched is the product of both those value.
+
+\subsection{Ceiling Division for Block Count}
+\label{ssec:ceiling-div}
+
+The block count must be large enough to cover all $N$ elements. Because the
+hardware requires whole blocks, the count is computed with \ppterm{ceiling
+division}:
+
+\[
+  \text{blocks}
+  = \left\lceil \frac{N}{\text{tpb}} \right\rceil
+  = \frac{N + \text{tpb} - 1}{\text{tpb}}
+\]
+
+tpb = threads per block
+
+Adding $(\text{tpb} - 1)$ before dividing ensures any non-zero remainder
+rounds up. Table~\ref{tab:ceiling} illustrates the formula for three cases.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{Ceiling division examples with \texttt{tpb} = 256.}
+\label{tab:ceiling}
+\begin{tabularx}{\textwidth}{rXrr}
+\toprule
+\textbf{$N$} & \textbf{Formula} & \textbf{Blocks} & \textbf{Total threads} \\
+\midrule
+1000 & $(1000 + 255)/256 = 1255/256$ & 4 & 1024 \\
+1024 & $(1024 + 255)/256 = 1279/256$ & 4 & 1024 \\
+1025 & $(1025 + 255)/256 = 1280/256$ & 5 & 1280 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Using \texttt{dim3} for 2D/3D Grids}
+\label{ssec:dim3}
+
+For 2D data (matrices, images), use \ppterm{dim3} structs to specify 2D block
+and grid dimensions:
+
+\begin{ppprogram}{2D kernel launch with \texttt{dim3}}{prog:2d-launch}
+\begin{lstlisting}[language=C++]
+__global__ void mat_kernel(float *A, int M, int N) {
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < M && col < N)
+        A[row * N + col] *= 2.0f; 
+}
+
+/* Host-side launch configuration */
+dim3 block(16, 16);
+dim3 grid((N + 15) / 16, (M + 15) / 16);
+mat_kernel<<<grid, block>>>(d_A, M, N);
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}
+The maximum number of threads per block is \textbf{1024} on all GPUs with
+Compute Capability $\geq 2.0$. This is a hardware limit:
+\ppinline{dim3(32,32)} gives exactly 1024 threads and is valid;
+\ppinline{dim3(32,33)} gives 1056 threads and causes a launch failure
+(\ppinline{cudaErrorInvalidConfiguration}). Common block sizes are 128, 256,
+or 512 threads.
+\end{ppnote}
+
+\subsection{The \texttt{cudaDeviceSynchronize()} Call}
+\label{ssec:cds}
+
+Kernel launches are \emph{asynchronous}: the \ppinline{<<<...>>>} call
+returns immediately and the host continues while the GPU works in parallel.
+\ppinline{cudaDeviceSynchronize()} is a blocking call that pauses the host
+thread until all previously issued GPU work completes. Its programmers responsibility to insert it correctly.
+
+\begin{pppitfall}
+Omitting \ppinline{cudaDeviceSynchronize()} before a device-to-host
+\ppinline{cudaMemcpy} is a silent race condition. The copy may start while
+the kernel is still writing results, producing partially written or stale
+data with no error message.
+\end{pppitfall}
+
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Data Transfer --- Host $\leftrightarrow$ Device}
+\label{sec:data-transfer}
+
+GPU threads can only operate on memory allocated in device (GPU) space. The
+host and device maintain separate address spaces, so data movement must be
+managed explicitly by the programmer using the CUDA runtime API.
+
+\subsection{Core Memory API Functions}
+\label{ssec:memory-api}
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{Essential CUDA memory management functions.}
+\label{tab:cuda-api}
+
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{6pt}
+
+\begin{tabularx}{\textwidth}{
+|>{\raggedright\arraybackslash}p{0.32\textwidth}
+|>{\raggedright\arraybackslash}X
+|>{\raggedright\arraybackslash}X|}
+\hline
+
+\textbf{Function} & \textbf{Purpose} & \textbf{CPU analogue} \\
+\hline
+
+\ppinline{cudaMalloc(\&ptr, bytes)}
+& Allocate \ppinline{bytes} in device GDRAM
+& \ppinline{malloc} \\
+\hline
+
+\ppinline{cudaFree(ptr)}
+& Free \ppinline{cudaMalloc}'d device memory
+& \ppinline{free} \\
+\hline
+
+\ppinline{cudaMemcpy(dst, src, bytes, dir)}
+& Transfer data; \ppinline{dir} selects H2D / D2H / D2D
+& \ppinline{memcpy} \\
+\hline
+
+\ppinline{cudaDeviceSynchronize()}
+& Block host until all GPU work completes
+& (join threads) \\
+\hline
+
+\ppinline{cudaMemcpyToSymbol (sym,src,b)}
+& Copy host data to \ppinline{\_\_constant\_\_} variable
+& --- \\
+\hline
+
+\end{tabularx}
+\end{table}
+
+\subsection{The Complete Lifecycle}
+\label{ssec:lifecycle}
+
+Every CUDA program that transfers data follows a six-step lifecycle:
+
+\begin{enumerate}
+  \item Allocate and fill host arrays (\ppinline{malloc} / \ppinline{new}).
+  \item Allocate device arrays (\ppinline{cudaMalloc}).
+  \item Copy inputs host $\to$ device (\ppinline{cudaMemcpyHostToDevice}).
+  \item Launch kernel and synchronise
+    (\ppinline{<<<>>>} + \ppinline{cudaDeviceSynchronize()}).
+  \item Copy results device $\to$ host (\ppinline{cudaMemcpyDeviceToHost}).
+  \item Free all allocations (\ppinline{cudaFree}, \ppinline{free} /
+    \ppinline{delete[]}).
+\end{enumerate}
+
+\subsection{The \texttt{CUDA\_CHECK} Error-Checking Macro}
+\label{ssec:cuda-check}
+
+Every CUDA API call returns a \ppinline{cudaError\_t} status code. Without
+explicit checking, errors such as out-of-memory allocations, invalid
+arguments, or misaligned pointers are silently ignored, and the program
+continues with null or invalid pointers producing mysterious crashes far from
+the true failure site.
+
+\begin{ppprogram}{Full CUDA host code with error checking and lifecycle}{prog:cuda-full}
+\begin{lstlisting}[language=C++]
+/* Error-checking macro -- place in a common header */
+#define CUDA_CHECK(err)                                           \
+    if (err != cudaSuccess) {                                     \
+        fprintf(stderr, "CUDA error: %s at %s:%d\n",             \
+                cudaGetErrorString(err), __FILE__, __LINE__);     \
+        exit(EXIT_FAILURE); }
+
+int main() {
+    int N = 1 << 20;                   /* 1 M elements */
+    size_t bytes = N * sizeof(float);
+
+    /* Step 1: host arrays */
+    float *h_A = new float[N], *h_B = new float[N];
+    float *h_C = new float[N];
+    /* ... fill h_A, h_B ... */
+
+    /* Step 2: device arrays */
+    float *d_A, *d_B, *d_C;
+    CUDA_CHECK(cudaMalloc(&d_A, bytes));
+    CUDA_CHECK(cudaMalloc(&d_B, bytes));
+    CUDA_CHECK(cudaMalloc(&d_C, bytes));
+
+    /* Step 3: H2D copies */
+    CUDA_CHECK(cudaMemcpy(d_A, h_A, bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_B, h_B, bytes, cudaMemcpyHostToDevice));
+
+    /* Step 4: launch + sync */
+    int tpb = 256;
+    int blocks = (N + tpb - 1) / tpb;
+    vector_add<<<blocks, tpb>>>(d_A, d_B, d_C, N);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    /* Step 5: D2H copy */
+    CUDA_CHECK(cudaMemcpy(h_C, d_C, bytes, cudaMemcpyDeviceToHost));
+
+    /* Step 6: cleanup */
+    cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
+    delete[] h_A;  delete[] h_B;  delete[] h_C;
+    return 0;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}
+\textbf{Forgetting \ppinline{cudaFree} causes a device memory leak.}
+Unlike stack variables, CUDA-allocated memory is not freed when a C++ scope
+ends. The allocation persists for the lifetime of the process. All device
+memory is reclaimed on process exit, but for long-running programs failing
+to call \ppinline{cudaFree} will eventually exhaust the GPU memory pool.
+Always pair every \ppinline{cudaMalloc} with a matching \ppinline{cudaFree}.
+\end{ppnote}
+
+\begin{ppnote}
+  \textbf{PCI-Express is a bottleneck.}  In the benchmark of this
+  lecture, transferring two $2048\times 2048$ matrices from host to
+  device took $\approx 7.8$~ms over PCIe, which is roughly comparable
+  to the GPU kernel execution time of $\approx 9$~ms.  For small
+  matrices the data-transfer overhead can \emph{dominate} and eliminate
+  any advantage of GPU acceleration.  The general principle is: keep
+  data on the device as long as possible, and overlap transfers with
+  computation using CUDA Streams when feasible.
+\end{ppnote}
+
+
+\section{Compiling CUDA Programs}
+\label{sec:cuda-compile}
+% =============================================================================
+
+CUDA source files use the \texttt{.cu} extension and are compiled by
+\ppinline{nvcc}, NVIDIA's compiler driver.  It (1)~separates host and
+device code, (2)~compiles device code to PTX then to a GPU binary
+(SASS), and (3)~passes the host code to GCC.
+
+\begin{ppprogram}{Build command for \texttt{tensor\_bench.cu}}{prog:cuda-build}
+\begin{lstlisting}[language=bash, numbers=none]
+nvcc -O3 -Xcompiler "-O3 -march=native -fopenmp" \
+     -o tensor_bench tensor_bench.cu -lm -lgomp
+\end{lstlisting}
+\end{ppprogram}
+
+\ppinline{-Xcompiler} tunnels flags to GCC; \ppinline{-lgomp} attaches
+the OpenMP \emph{runtime} at link time (the compile-time
+\ppinline{-fopenmp} alone is insufficient).
+
+% =============================================================================
+\section{Case Study: Matrix Multiplication Benchmark}
+\label{sec:cuda-benchmark}
+% =============================================================================
+
+We now measure five
+implementations of the matrix multiplication
+$C[N][M] \mathrel{+}= A[N][K] \times B[K][M]$
+with $N=M=K=2048$ ($\approx17.2$~GFLOPs).
+
+\subsection{Implementation 1: Sequential}
+
+\begin{ppprogram}{Sequential triple-loop tensor contraction}{prog:cuda-seq}
+\begin{lstlisting}[language=C]
+static void tensor_sequential(
+    const float *A, const float *B, float *C, int n, int m, int k)
+{
+    for (int i = 0; i < n; i++)
+        for (int p = 0; p < k; p++) {
+            float a_ip = A[i*k + p]; // hoisted: avoids re-loading A each j
+            for (int j = 0; j < m; j++)
+                C[i*m + j] += a_ip * B[p*m + j];
+        }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+The \ppinline{i--p--j} loop order hoists \ppinline{A[i][p]} out of the
+innermost loop, reducing loads and improving register reuse.  Despite
+this, execution takes $\approx1800$~ms and serves as the baseline.
+
+\subsection{Implementation 2: OpenMP Flat}
+
+\begin{ppprogram}{OpenMP flat: \ppinline{collapse(2)} + SIMD}{prog:cuda-ompflat}
+\begin{lstlisting}[language=OpenMP]
+static void tensor_omp_flat(
+    const float *A, const float *B, float *C, int n, int m, int k)
+{
+    #pragma omp parallel for schedule(static) collapse(2)
+    for (int i = 0; i < n; i++)
+        for (int p = 0; p < k; p++) {
+            float a_ip = A[i*k + p];
+            #pragma omp simd
+            for (int j = 0; j < m; j++)
+                C[i*m + j] += a_ip * B[p*m + j];
+        }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\ppinline{collapse(2)} merges the outer two loops into $N\times K =
+4{,}194{,}304$ iterations.  \ppinline{simd} vectorises the innermost loop
+with AVX/AVX-512.  On 40 cores: $\approx90$~ms ($\approx20\times$).
+
+\begin{pppitfall}
+\ppinline{collapse(2)} does not always improve performance.  On NUMA
+machines it can destroy data locality by distributing iterations that
+share cache lines across remote cores.  Always profile with and without.
+\end{pppitfall}
+
+\subsection{Implementation 3: OpenMP Tiled}
+
+\begin{ppprogram}{OpenMP tiled: $32\times32$ cache-blocking + SIMD}{prog:cuda-omptile}
+\begin{lstlisting}[language=OpenMP]
+#define CPU_TILE 32
+static void tensor_omp_tiled(
+    const float *A, const float *B, float *C, int n, int m, int k)
+{
+    #pragma omp parallel for schedule(static)
+    for (int ii = 0; ii < n; ii += CPU_TILE)
+      for (int pp = 0; pp < k; pp += CPU_TILE)
+        for (int jj = 0; jj < m; jj += CPU_TILE) {
+            int ie=(ii+CPU_TILE<n)?ii+CPU_TILE:n;
+            int pe=(pp+CPU_TILE<k)?pp+CPU_TILE:k;
+            int je=(jj+CPU_TILE<m)?jj+CPU_TILE:m;
+            for (int i=ii; i<ie; i++)
+              for (int p=pp; p<pe; p++) {
+                float a_ip = A[i*k+p];
+                #pragma omp simd
+                for (int j=jj; j<je; j++)
+                  C[i*m+j] += a_ip * B[p*m+j];
+              }
+        }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+$32\times32$ tiles fit within L1 ($4$~KB per tile $\ll$ typical 32--48~KB
+L1), so inner loops operate almost entirely from cache.
+
+\subsection{Implementation 4: CUDA Naive}
+\label{sec:cuda-naive}
+
+\begin{ppexample}
+One thread per output element $C[\text{row}][\text{col}]$; each iterates
+over all $K$ positions in the contracted dimension, reading from GDRAM.
+\end{ppexample}
+
+\begin{ppprogram}{CUDA naive kernel: one thread per output element}{prog:cuda-naive}
+\begin{lstlisting}[language=C++]
+__global__ void kernel_naive(
+    const float * __restrict__ A, const float * __restrict__ B,
+          float * __restrict__ C, int n, int m, int k)
+{
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n || col >= m) return;
+
+    float acc = 0.f;
+    for (int p = 0; p < k; p++)
+        acc += A[row*k + p] * B[p*m + col];
+    C[row*m + col] += acc;
+}
+
+// Launch:
+dim3 block_naive(16, 16);
+dim3 grid_naive((M+15)/16, (N+15)/16);
+kernel_naive<<<grid_naive, block_naive>>>(dA, dB, dC, N, M, K);
+\end{lstlisting}
+\end{ppprogram}
+
+Despite no shared memory usage, the naive kernel achieves $\approx9$~ms
+($200\times$ over sequential) because thousands of threads hide the high
+GDRAM latency through massive occupancy.
+
+\subsection{Implementation 5: CUDA Tiled (Shared Memory)}
+\label{sec:cuda-tiling}
+
+The naive kernel re-loads each element of \textbf{A} $M$ times and each
+element of \textbf{B} $N$ times from GDRAM.  The tiled kernel eliminates
+this: each block \emph{cooperatively} loads a $T\times T$ sub-tile into
+shared memory, accumulates partial dot products, and advances to the next
+tile.
+
+\begin{ppprogram}{CUDA tiled kernel with shared-memory staging}{prog:cuda-tiled}
+\begin{lstlisting}[language=C++]
+#define GPU_TILE 16
+__global__ void kernel_tiled(
+    const float * __restrict__ A, const float * __restrict__ B,
+          float * __restrict__ C, int n, int m, int k)
+{
+    __shared__ float sA[GPU_TILE][GPU_TILE];
+    __shared__ float sB[GPU_TILE][GPU_TILE];
+    int row = blockIdx.y * GPU_TILE + threadIdx.y;
+    int col = blockIdx.x * GPU_TILE + threadIdx.x;
+    int ty = threadIdx.y, tx = threadIdx.x;
+    float acc = 0.f;
+
+    for (int ph = 0; ph < (k + GPU_TILE - 1) / GPU_TILE; ph++) {
+        int aCol = ph * GPU_TILE + tx;
+        int bRow = ph * GPU_TILE + ty;
+        sA[ty][tx] = (row<n && aCol<k) ? A[row*k + aCol] : 0.f;
+        sB[ty][tx] = (bRow<k && col<m) ? B[bRow*m + col] : 0.f;
+        __syncthreads();       /* wait for all writes */
+
+        #pragma unroll
+        for (int t = 0; t < GPU_TILE; t++)
+            acc += sA[ty][t] * sB[t][tx];
+        __syncthreads();       /* wait for all reads */
+    }
+    if (row < n && col < m)
+        C[row*m + col] += acc;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+The first \ppinline{\_\_syncthreads()} ensures all 256 threads have
+written to shared memory before any reads begin.  The second prevents a
+fast thread from overwriting a tile while slow threads are still
+computing from it.
+
+\begin{pppitfall}
+Removing either \ppinline{\_\_syncthreads()} introduces a silent data
+race: a fast thread may load the \emph{next} tile into \ppinline{sA}/
+\ppinline{sB} while a slow thread is still accumulating from the
+\emph{current} tile.  The CUDA memory model provides no intra-block
+ordering without explicit barriers.
+\end{pppitfall}
+
+\paragraph{Memory traffic reduction.}
+For tile size $T$:
+\[
+\begin{aligned}
+  \text{Naive DRAM reads} &= 2NKM, \\
+  \text{Tiled DRAM reads} &= T(NK + KM) = \mathcal{O}(NKM/T).
+\end{aligned}
+\]
+Each $T\times T$ tile is fetched once and reused $T$ times in shared memory.
+\subsection{Performance Summary}
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{Benchmark results. 40-core CPU server, NVIDIA A100-class GPU.
+$N=M=K=2048$, \ppinline{float}, median of 5 runs.}
+\label{tab:cuda-bench}
+
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{6pt}
+
+\begin{tabularx}{\textwidth}{
+|>{\raggedright\arraybackslash}X
+|c
+|c
+|>{\raggedright\arraybackslash}X|}
+\hline
+
+\textbf{Variant} & \textbf{ms} & \textbf{Speed-up} & \textbf{Technique} \\
+\hline
+
+Sequential & $\approx1800$ & $1\times$ & i--p--j loop \\
+\hline
+
+OMP flat (40 threads) & $\approx90$ & $\approx20\times$ & \ppinline{collapse(2)} + SIMD \\
+\hline
+
+OMP tiled ($32\times32$) & $<90$ & $>20\times$ & Cache blocking \\
+\hline
+
+CUDA naive & $\approx9$ & $\approx200\times$ & One thread/element \\
+\hline
+
+CUDA tiled (shared mem) & $<9$ & $>200\times$ & Shared-memory tiling \\
+\hline
+
+H2D transfer (A + B) & $\approx7.8$ & --- & PCIe \\
+\hline
+
+D2H transfer (C) & $\approx2$ & --- & PCIe \\
+\hline
+
+\textit{CUDA tiled (end-to-end)} & $\approx19$ & $\approx95\times$ & Kernel + transfers \\
+\hline
+
+\end{tabularx}
+\end{table}
+
+\begin{ppkey}
+PCIe transfer can cost as much as the kernel itself.  In iterative
+workloads (training loops, solvers) data is reused many times, making
+transfer cost amortised and negligible.
+\end{ppkey}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Warps, Divergence, Occupancy, and Streams}
+\label{sec:advanced}
+
+The following concepts are essential for writing correct and performant CUDA
+code. They underpin many examination questions and real-world optimisation
+decisions.
+
+\subsection{Warps and SIMT Execution}
+\label{ssec:warps}
+
+The SM hardware groups threads into \ppterm{warps} of 32. All 32 threads in a
+warp execute the \emph{same instruction} simultaneously on the SM's functional
+units. This model is called \ppterm{SIMT} (Single Instruction, Multiple
+Threads). The SM's warp schedulers pick a ready warp each clock cycle and
+issue its instruction to all 32 cores at once. If a warp stalls (e.g.,
+waiting for a GDRAM fetch), the scheduler immediately switches to another
+ready warp, hiding the memory latency at zero cost.
+
+\begin{ppnote}
+A thread block of 256 threads is automatically decomposed into
+$256 / 32 = 8$ warps by the hardware. Warp $k$ consists of threads
+$32k \ldots 32k + 31$. The warp is the fundamental scheduling unit; the
+programmer sees threads, but the hardware sees warps.
+\end{ppnote}
+
+\subsection{Warp Divergence}
+\label{ssec:warp-divergence}
+
+\ppterm{Warp divergence} occurs when threads within the same 32-thread warp
+take different paths through a conditional branch. Because all threads must
+execute the same instruction, the hardware serialises the paths: it first
+executes the \emph{true} branch with the other threads masked off, then
+executes the \emph{false} branch with a complementary mask. In the worst
+case (32 unique paths per warp), throughput drops to $1/32$.
+
+\begin{ppprogram}{Warp divergence: problematic vs.\ corrected}{prog:divergence}
+\begin{lstlisting}[language=C++]
+/* DIVERGENT: threads in the SAME warp take different branches    */
+if (threadIdx.x % 2 == 0)   /* half go here...                   */
+    data[i] *= 2.0f;
+else                          /* ...half go here                   */
+    data[i] += 1.0f;          /* GPU serialises both paths: 2x cost */
+
+/* NON-DIVERGENT: all threads in a warp take the SAME branch      */
+if (blockIdx.x % 2 == 0)    /* all threads in a block agree...   */
+    data[i] *= 2.0f;
+else
+    data[i] += 1.0f;          /* no serialisation penalty           */
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppkey}
+Divergence is a \emph{per-warp} phenomenon. If all 32 threads in a warp take
+the same branch there is no divergence penalty, regardless of what threads in
+other warps do. Design your conditionals so that entire warps (groups of 32
+consecutive threads by \ppinline{threadIdx}) agree.
+\end{ppkey}
+
+\subsection{Occupancy}
+\label{ssec:occupancy}
+
+\ppterm{Occupancy} is the ratio of active warps on an SM to the maximum
+number of warps the SM can support. Higher occupancy gives the warp scheduler
+more candidates to switch between when warps stall, helping to hide memory
+latency. Occupancy is limited by three hardware resources:
+
+\begin{itemize}
+  \item \textbf{Registers per thread.} Each SM has a fixed register file
+    (${\approx}65\,536$ registers). More registers per thread $\Rightarrow$
+    fewer threads fit $\Rightarrow$ lower occupancy.
+  \item \textbf{Shared memory per block.} The SM has fixed shared memory
+    (${\approx}48\,\text{KB}$). Larger \ppinline{\_\_shared\_\_} arrays per
+    block $\Rightarrow$ fewer blocks fit on the SM simultaneously.
+  \item \textbf{Max warps/blocks per SM.} Hardware limits (e.g.\ 64 warps and
+    32 blocks per SM on the A100). Block size determines how many blocks are
+    needed to reach the warp maximum.
+\end{itemize}
+
+\begin{ppexample}
+SM has $48\,\text{KB}$ shared memory. Each block allocates
+\ppinline{\_\_shared\_\_ float tile[1024]} $= 4\,\text{KB}$.
+Maximum blocks from shared memory: $48/4 = 12$ blocks.
+With 256 threads per block ($= 8$ warps), $12$ blocks yield $96$ active
+warps. With a 64-warp SM maximum, occupancy $= 96/64 \Rightarrow 100\%$
+(capped by the hardware limit).
+
+If the tile were $16\,\text{KB}$ per block: only $3$ blocks fit
+$\Rightarrow$ $24$ active warps $\Rightarrow$ $37.5\%$ occupancy,
+giving poor latency hiding.
+\end{ppexample}
+
+\subsection{Coalesced Memory Access}
+\label{ssec:coalescing}
+
+Global memory (GDRAM) is accessed in transactions of 128 bytes. When all 32
+threads in a warp read \emph{consecutive} memory locations, the hardware
+merges them into a \emph{single} 128-byte transaction --- this is
+\ppterm{coalesced access}, delivering peak memory bandwidth.
+
+\begin{ppprogram}{Coalesced vs.\ uncoalesced global memory access}{prog:coalescing}
+\begin{lstlisting}[language=C++]
+/* COALESCED: thread i reads A[i] -- consecutive addresses.
+   Warp reads A[0..31] in ONE 128-byte transaction.             */
+float val = A[i];   /* i = blockIdx.x*blockDim.x + threadIdx.x */
+
+/* UN-COALESCED: thread i reads A[i*32] -- strided addresses.
+   Warp reads 32 separate cache lines -> up to 32 transactions. */
+float val = A[i * 32];
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}
+Uncoalesced access can be up to $32\times$ slower than coalesced access for
+the same amount of data. On an A100 GPU with $2\,\text{TB/s}$ peak bandwidth,
+uncoalesced strided access can drop effective bandwidth to around
+$60\,\text{GB/s}$. Always arrange data so consecutive threads access
+consecutive addresses.
+\end{ppnote}
+
+\subsection{Shared Memory Bank Conflicts}
+\label{ssec:bank-conflicts}
+
+Shared memory is divided into 32 banks. Successive 4-byte words are assigned
+to successive banks cyclically ($\text{bank} = \text{address} \bmod 32$). If
+two or more threads in a warp access \emph{different addresses} in the same
+bank, those accesses are serialised --- this is a \ppterm{bank conflict}.
+Accessing the \emph{same} address (broadcast) has no conflict.
+
+\begin{ppprogram}{Shared memory bank conflict examples}{prog:bank-conflicts}
+\begin{lstlisting}[language=C++]
+/* NO conflict: thread tx accesses tile[tx] -- all different banks */
+float val = tile[threadIdx.x];
+
+/* 2-WAY conflict: threads 0 and 16 both map to bank 0            */
+float val = tile[threadIdx.x * 2];
+
+/* BROADCAST (no conflict): all threads read the same address      */
+float val = tile[0];     /* broadcast to all 32 threads at once    */
+\end{lstlisting}
+\end{ppprogram}
+
+\subsection{CUDA Streams}
+\label{ssec:cuda-streams}
+
+A \ppterm{CUDA Stream} is an ordered sequence of GPU operations that execute
+in submission order. Operations in \emph{different} streams may overlap if
+hardware resources permit. The primary use of streams is to pipeline PCIe
+data transfer with kernel execution, hiding transfer latency.
+
+\begin{ppprogram}{Two streams overlapping transfer with compute}{prog:streams}
+\begin{lstlisting}[language=C++]
+float *h_pinned;
+cudaMallocHost(&h_pinned, bytes);  /* pinned (page-locked) host memory */
+
+cudaStream_t s1, s2;
+cudaStreamCreate(&s1);
+cudaStreamCreate(&s2);
+
+/* Stream 1: transfer A, run kernel A, copy result A back */
+cudaMemcpyAsync(d_A, h_A, bytes, cudaMemcpyHostToDevice, s1);
+kernel_A<<<grid, block, 0, s1>>>(d_A, d_out_A, N);
+cudaMemcpyAsync(h_out_A, d_out_A, bytes, cudaMemcpyDeviceToHost, s1);
+
+/* Stream 2: overlaps with stream 1's kernel */
+cudaMemcpyAsync(d_B, h_B, bytes, cudaMemcpyHostToDevice, s2);
+kernel_B<<<grid, block, 0, s2>>>(d_B, d_out_B, N);
+cudaMemcpyAsync(h_out_B, d_out_B, bytes, cudaMemcpyDeviceToHost, s2);
+
+cudaDeviceSynchronize();    /* wait for BOTH streams to complete */
+cudaFreeHost(h_pinned);
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}
+\ppinline{cudaMemcpyAsync} requires \ppterm{pinned (page-locked)} host memory
+allocated with \ppinline{cudaMallocHost} or \ppinline{cudaHostAlloc}. Normal
+\ppinline{malloc} memory can be swapped to disk by the OS; the GPU DMA engine
+requires memory that is guaranteed to remain in physical RAM. Pinned memory
+also yields higher PCIe transfer bandwidth than pageable memory.
+\end{ppnote}
+
+\begin{ppkey}
+Sequential execution (one stream): PCIe transfer and kernel run back-to-back.
+Two overlapping streams: PCIe transfer of dataset $B$ overlaps with kernel
+execution on dataset $A$, yielding a speedup approaching $2\times$ for
+transfer-bound workloads.
+\end{ppkey}
+
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Common Doubts and Solutions}
+\label{sec:doubts}
+
+\begin{enumerate}
+\item{\textbf{Why is \ppinline{cudaDeviceSynchronize()} needed after a kernel launch?}}
+\label{ssec:doubt-sync}
+
+Kernel launches in CUDA are asynchronous by default: the host CPU continues
+executing immediately after the \ppinline{<<<>>>} call without waiting for
+the GPU to finish. \ppinline{cudaDeviceSynchronize()} inserts a blocking wait
+on the host until all previously submitted GPU work in the default stream
+completes.
+
+Without it, a subsequent \ppinline{cudaMemcpy DeviceToHost} may begin before
+the kernel finishes writing results, returning partial or uninitialised data.
+Note: a blocking \ppinline{cudaMemcpy} does implicitly synchronise, but
+relying on this implicit behaviour is fragile. Always use explicit
+synchronisation.
+
+\item{\textbf{Why is the guard \ppinline{if (i < N)} needed inside the kernel?}}
+\label{ssec:doubt-guard}
+
+You cannot always launch exactly $N$ threads because the block size must
+divide the total thread count evenly (hardware requires whole blocks). If
+$N = 1000$ and \ppinline{tpb = 256}, you must launch $4 \times 256 = 1024$
+threads --- 24 more than needed. The guard \ppinline{if (i < N)} prevents
+those 24 surplus threads from reading or writing beyond the array bounds,
+which would cause undefined behaviour (silent data corruption on the GPU).
+
+\item{\textbf{Double roles of \ppinline{\_\_device\_\_} as function vs.\ variable qualifier?}}
+\label{ssec:doubt-device-dual}
+
+The \ppinline{\_\_device\_\_} qualifier has two distinct uses. As a
+\emph{function} qualifier (\ppinline{\_\_device\_\_ float myFunc()}) it
+marks a helper function that runs on the GPU and can only be called from
+device code. As a \emph{variable} qualifier
+(\ppinline{\_\_device\_\_ float d\_counter}) it declares a variable that
+resides in global GDRAM, accessible by all threads throughout the application.
+The former has function scope; the latter has application lifetime. Context
+makes it clear which meaning applies.
+
+\item{\textbf{Can I access host memory directly from inside a kernel?}}
+\label{ssec:doubt-host-access}
+
+No. Host (CPU) memory and device (GPU) memory are physically separate. A
+kernel running on the GPU cannot dereference a pointer pointing to host RAM
+--- the result is an access violation with unspecified behaviour.
+
+\emph{Exception:} \ppterm{Unified Memory} (\ppinline{cudaMallocManaged})
+creates a managed address space that the CUDA runtime automatically migrates
+between host and device as needed. This simplifies programming at the cost
+of some performance overhead.
+
+\item{\textbf{Why is \ppinline{\_\_syncthreads()} required before reading shared memory?}}
+\label{ssec:doubt-syncthreads}
+
+Threads in the same block run concurrently but not necessarily in lockstep.
+After each thread writes its value to \ppinline{\_\_shared\_\_} memory, the
+hardware does not guarantee that all writes are visible to other threads
+immediately. \ppinline{\_\_syncthreads()} is a block-level barrier: every
+thread pauses until \emph{all} threads in the block have reached the barrier,
+ensuring the shared array is fully populated before anyone reads it. A missing
+\ppinline{\_\_syncthreads()} is one of the most common and hardest-to-reproduce
+CUDA bugs.
+
+\item{\textbf{Can two thread blocks communicate via \texttt{\_\_shared\_\_} memory?}}
+\label{ssec:doubt-cross-block}
+
+No. \ppinline{\_\_shared\_\_} memory is private to each thread block. Each
+block has its own independent shared memory region --- blocks cannot read or
+write each other's shared memory. For cross-block communication, use
+\ppinline{\_\_device\_\_} global memory (GDRAM) with atomic operations, or
+restructure the algorithm into multiple kernel launches. This constraint is
+fundamental to the CUDA execution model and is why grid-wide synchronisation
+requires a new kernel launch.
+\end{enumerate}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Solved Exercises}
+\label{sec:solved-cuda}
+
+% ── Exercise 1 ───────────────────────────────────────────────────────────────
+\begin{ppexercises}
+\ppexercise{%
+  Given $N = 1000$ and \ppinline{threadsPerBlock = 256}:
+  (a) how many blocks are launched?
+  (b) what is the total number of threads?
+  (c) what is the global index of the last thread?
+  (d) why must the kernel contain \ppinline{if (i < N)}?}
+\end{ppexercises}
+
+\textbf{Solution.}
+
+(a) Using ceiling division:
+\[
+\begin{aligned}
+  \text{blocks} &= \lceil 1000/256 \rceil \\
+                 &= (1000 + 255)/256 \\
+                 &= \lfloor 1255/256 \rfloor = 4
+\end{aligned}
+\]
+
+(b) Total threads: $4 \times 256 = 1024$.
+
+(c) The last thread has index $1024 - 1 = \mathbf{1023}$.
+
+(d) Threads with indices $1000$--$1023$ (24 surplus threads) have no valid
+array element. Without the guard, each executes
+\ppinline{C[i] = A[i] + B[i]} at out-of-bounds addresses, causing silent
+memory corruption with no runtime error.
+
+% ── Exercise 2 ───────────────────────────────────────────────────────────────
+\begin{ppexercises}
+\ppexercise{%
+  What is the difference between \ppinline{\_\_device\_\_} and
+  \ppinline{\_\_shared\_\_} variable qualifiers? Compare scope, latency, and
+  typical use case.}
+\end{ppexercises}
+
+\textbf{Solution.}
+
+\ppinline{\_\_device\_\_} variables reside in global device DRAM (GDRAM),
+accessible by \emph{all} threads in all blocks throughout the application.
+Latency is high (${\sim}600$ cycles uncached), and capacity is measured in
+gigabytes. They are appropriate for large arrays and global state.
+
+\ppinline{\_\_shared\_\_} variables reside on-chip in the SM's SRAM,
+accessible only by threads in the \emph{same block}. Latency is very low
+(${\sim}5$ cycles) and capacity is small (${\approx}48\,\text{KB}$ per SM).
+They are used for data-reuse patterns (tiling): load a tile from GDRAM into
+shared memory once, then perform many fast reads from shared memory.
+
+% ── Exercise 3 ───────────────────────────────────────────────────────────────
+\begin{ppexercises}
+\ppexercise{%
+  Write host-side CUDA code to allocate device memory for two float arrays
+  \ppinline{d\_X} and \ppinline{d\_Y} of size $N$ and one output scalar
+  \ppinline{d\_out}; copy \ppinline{h\_X} and \ppinline{h\_Y} to the
+  device; and launch a kernel \ppinline{dot\_product} with 256 threads per
+  block.}
+\end{ppexercises}
+
+\textbf{Solution.}
+
+\begin{lstlisting}[language=C++]
+float *d_X, *d_Y, *d_out;
+size_t bytes = N * sizeof(float);
+
+CUDA_CHECK(cudaMalloc(&d_X,   bytes));
+CUDA_CHECK(cudaMalloc(&d_Y,   bytes));
+CUDA_CHECK(cudaMalloc(&d_out, sizeof(float)));
+
+CUDA_CHECK(cudaMemcpy(d_X, h_X, bytes, cudaMemcpyHostToDevice));
+CUDA_CHECK(cudaMemcpy(d_Y, h_Y, bytes, cudaMemcpyHostToDevice));
+
+int tpb    = 256;
+int blocks = (N + tpb - 1) / tpb;
+dot_product<<<blocks, tpb>>>(d_X, d_Y, d_out, N);
+CUDA_CHECK(cudaDeviceSynchronize());
+\end{lstlisting}
+
+% ── Exercise 4 ───────────────────────────────────────────────────────────────
+\begin{ppexercises}
+\ppexercise{%
+  What is warp divergence? Give a concrete code example that causes
+  divergence, rewrite it to eliminate the divergence, and explain the
+  performance cost.}
+\end{ppexercises}
+
+\textbf{Solution.}
+
+A warp is 32 threads executing the same instruction (SIMT). Divergence occurs
+when threads in the same warp take different branches. The GPU serialises
+both paths using thread masking: it runs the true-branch threads while
+masking off the false-branch threads, then vice versa.
+
+\begin{lstlisting}[language=C++]
+/* Divergent: adjacent threads branch differently (mod 2 on threadIdx). */
+if (threadIdx.x % 2 == 0)
+    data[i] *= 2.0f;
+else
+    data[i] += 1.0f;    /* GPU executes two serial passes -> 2x slower */
+
+/* Non-divergent: entire blocks branch the same way. */
+if (blockIdx.x % 2 == 0)
+    data[i] *= 2.0f;
+else
+    data[i] += 1.0f;    /* all 32 threads in a warp agree -> no penalty */
+\end{lstlisting}
+
+In the worst case (32 unique paths per warp), throughput drops to $1/32$
+of the non-divergent throughput.
+
+% ── Exercise 5 ───────────────────────────────────────────────────────────────
+\begin{ppexercises}
+\ppexercise{%
+  Design a CUDA kernel for 2D matrix multiplication $C = A \times B$ where
+  $A$ is $M \times K$ and $B$ is $K \times N$. Write the kernel and its
+  host-side launch configuration. Identify the key performance bottleneck
+  and briefly describe how shared-memory tiling addresses it.}
+\end{ppexercises}
+
+\textbf{Solution.}
+
+\begin{lstlisting}[language=C++]
+__global__ void matmul(const float *A, const float *B, float *C,
+                       int M, int K, int N)
+{
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < M && col < N) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; k++)
+            sum += A[row*K + k] * B[k*N + col];
+        C[row*N + col] = sum;
+    }
+}
+
+/* Host launch */
+dim3 block(16, 16);
+dim3 grid((N + 15) / 16, (M + 15) / 16);
+matmul<<<grid, block>>>(d_A, d_B, d_C, M, K, N);
+\end{lstlisting}
+
+\textbf{Bottleneck.} Each thread independently reads $K$ elements from row
+$i$ of $A$ and $K$ elements from column $j$ of $B$, entirely from GDRAM.
+Total GDRAM traffic is $O(MNK)$ reads at ${\sim}600$ cycles each. Every
+element of $A$ and $B$ is re-read by many threads with no reuse.
+
+\textbf{Fix.} Shared-memory tiling loads a $T \times T$ sub-block of $A$
+and $B$ into \ppinline{\_\_shared\_\_} memory, computes partial dot products,
+then advances to the next tile. Each element is loaded from GDRAM only once
+per tile and reused $T$ times from fast shared memory, reducing GDRAM traffic
+by a factor of $T$.
+
+% ── Exercise 6 ───────────────────────────────────────────────────────────────
+\begin{ppexercises}
+\ppexercise{%
+  Design a parallel reduction kernel to compute the sum of $N$ floats using
+  shared memory. State the time complexity and explain what synchronisation
+  barriers are needed and why.}
+\end{ppexercises}
+
+\textbf{Solution.}
+
+\begin{lstlisting}[language=C++]
+__global__ void reduce(const float *d_in, float *d_out, int N)
+{
+    __shared__ float tile[256];
+    int i  = blockIdx.x * blockDim.x + threadIdx.x;
+    int tx = threadIdx.x;
+
+    tile[tx] = (i < N) ? d_in[i] : 0.0f;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+        if (tx < stride)
+            tile[tx] += tile[tx + stride];
+        __syncthreads();    /* required after EACH step */
+    }
+
+    if (tx == 0)
+        d_out[blockIdx.x] = tile[0];
+}
+\end{lstlisting}
+
+\textbf{Complexity.} Each block performs a tree reduction over 256 elements
+in $\log_2 256 = 8$ steps, each halving the number of active threads:
+$O(\log N)$ steps overall.
+
+\textbf{Synchronisation.} \ppinline{\_\_syncthreads()} is required after
+\emph{every} stride step because threads at stride $s$ must not read
+\ppinline{tile[tx]} until all threads at stride $2s$ have written their
+partial sum. Omitting even one barrier introduces a race condition producing
+non-deterministic, incorrect partial sums.
+
+% ── Exercise 7 ───────────────────────────────────────────────────────────────
+\begin{ppexercises}
+\ppexercise{%
+  An SM supports at most 64 warps and 32 blocks, has a 65\,536-register
+  file, and $48\,\text{KB}$ of shared memory. A kernel uses 128 threads per
+  block, $8\,\text{KB}$ of shared memory per block, and 32 registers per
+  thread. Compute the occupancy-limiting resource and the resulting SM
+  occupancy.}
+\end{ppexercises}
+
+\textbf{Solution.}
+
+Compute the maximum number of simultaneous blocks from each resource:
+
+\begin{itemize}
+  \item \textbf{Shared memory:}
+    $\lfloor 48\,\text{KB} / 8\,\text{KB} \rfloor = 6$ blocks.
+  \item \textbf{Registers:}
+    $\lfloor 65\,536 / (128 \times 32) \rfloor
+    = \lfloor 65\,536 / 4\,096 \rfloor = 16$ blocks.
+  \item \textbf{Max blocks per SM:} 32 blocks.
+  \item \textbf{Max warps per SM:}
+    $\lfloor 64 / (128 / 32) \rfloor = \lfloor 64 / 4 \rfloor = 16$ blocks.
+\end{itemize}
+
+The bottleneck is \textbf{shared memory}: only 6 blocks fit simultaneously.
+Each block has $128 / 32 = 4$ warps, giving $6 \times 4 = 24$ active warps.
+
+\[
+  \text{Occupancy} = \frac{24}{64} = 37.5\%
+\]
+
+To improve occupancy, reduce shared memory per block (e.g., use smaller
+tiles) so that more blocks can reside on the SM concurrently.
+
+
+% ─────────────────────────────────────────────────────────────────────────────
+% 
+=============================================================================
+\section{Unsolved Exercises}
+\label{sec:exercises-cuda}
+
+\addcontentsline{toc}{section}{Exercises}
+% =============================================================================
+
+\begin{ppexercises}
+
+  \ppexercise{
+    \textbf{Thread index formula.}
+    A CUDA kernel is launched with \ppinline{gridDim = (4,4,1)} and
+    \ppinline{blockDim = (8,8,1)}.
+    \begin{enumerate}[label=(\alph*)]
+      \item How many threads are launched in total?
+      \item Write the formula for the unique 2-D indices \ppinline{row}
+            and \ppinline{col} for each thread.
+      \item If the problem size is $25 \times 25$, which threads must be
+            guarded with a bounds check?
+    \end{enumerate}
+  }
+
+  \ppexercise{
+    \textbf{Device qualifiers.}
+    Classify each scenario as \ppinline{\_\_global\_\_},
+    \ppinline{\_\_device\_\_}, or \ppinline{\_\_host\_\_}, and explain why:
+    \begin{enumerate}[label=(\alph*)]
+      \item A helper function that computes a sigmoid, called from inside
+            a training kernel.
+      \item A function that reads a file from disk and initialises a host
+            array.
+      \item The entry point for a parallel reduction over a GPU array.
+    \end{enumerate}
+  }
+
+  \ppexercise{
+    \textbf{Memory spaces.}
+    For each use case, state the most appropriate CUDA variable qualifier
+    and justify your choice:
+    \begin{enumerate}[label=(\alph*)]
+      \item A lookup table of 256 float constants used read-only by every
+            thread.
+      \item A scratchpad array shared by all threads in a block during a
+            reduction.
+      \item A large output matrix written by kernel threads.
+    \end{enumerate}
+  }
+
+  \ppexercise{
+    \textbf{Grid sizing.}
+    You want to process a vector of $N = 1{,}000{,}007$ elements with a
+    1-D kernel using blocks of 256 threads.
+    \begin{enumerate}[label=(\alph*)]
+      \item How many blocks must you launch?
+      \item How many threads will have no work to do?
+      \item Write the C expression for the grid size using ceiling integer
+            division, without any floating-point arithmetic.
+    \end{enumerate}
+  }
+
+  \ppexercise{
+    \textbf{Shared-memory tiling.}
+    Consider Program~\ref{prog:cuda-tiled} with \ppinline{GPU\_TILE = 16} and
+    $K = 128$.
+    \begin{enumerate}[label=(\alph*)]
+      \item How many phases (\ppinline{ph} iterations) does a single
+            block execute?
+      \item How many bytes of shared memory does each block allocate?
+      \item By what factor does tiling reduce GDRAM reads compared to the
+            naive kernel for this configuration?
+    \end{enumerate}
+  }
+
+  \ppexercise{
+    \textbf{Synchronisation race.}
+    Explain what would go wrong if the \emph{first} \ppinline{\_\_syncthreads()}
+    call in Program~\ref{prog:cuda-tiled} were removed.  Give a concrete execution
+    scenario illustrating the race condition.
+  }
+
+  \ppexercise{
+    \textbf{Transfer overhead.}
+    Using the numbers from Table~\ref{tab:cuda-bench}:
+    \begin{enumerate}[label=(\alph*)]
+      \item What is the effective PCIe bandwidth (GB/s) achieved during
+            the H2D transfer of matrices A and B?
+            ($|A|+|B| = 2 \times 2048^2 \times 4$~bytes)
+      \item At what problem size $N$ (assuming $N=M=K$) would the H2D +
+            D2H transfer time equal the CUDA tiled kernel time?
+            (Assume kernel time scales as $N^3$ and transfer time as $N^2$.)
+    \end{enumerate}
+  }
+
+  \ppexercise{
+    \textbf{Occupancy analysis.}
+    An A100 GPU has 108 SMs, each supporting up to 2048 resident threads
+    and 164~KB of register file space.  A kernel uses 32 registers per
+    thread and a block size of 256.
+    \begin{enumerate}[label=(\alph*)]
+      \item How many blocks can be simultaneously resident on one SM?
+      \item What is the theoretical occupancy (active warps / maximum warps)?
+      \item If you increase the block size to 512, does occupancy improve or
+            worsen?  Why?
+    \end{enumerate}
+  }
+
+  \ppexercise{
+    \textbf{OpenMP vs CUDA speed-up.}
+    The OMP flat kernel achieves $\approx 20\times$ speed-up on 40 cores,
+    while the CUDA naive kernel achieves $\approx 200\times$.
+    \begin{enumerate}[label=(\alph*)]
+      \item Estimate the number of CUDA threads that must have been active
+            to explain this ratio, assuming each CUDA thread is as efficient
+            as one CPU core.
+      \item Why is the CUDA core count not the only factor?  Name two other
+            architectural features that contribute.
+    \end{enumerate}
+  }
+
+  \ppexercise{
+    \textbf{Programming challenge: register tiling.}
+    Extend \texttt{tensor\_bench.cu} with a sixth implementation: a CUDA
+    kernel where each thread computes a $2\times 2$ sub-tile of \textbf{C},
+    accumulating four accumulators in registers (register tiling).
+    \begin{enumerate}[label=(\alph*)]
+      \item Sketch the kernel, noting how \ppinline{threadIdx} maps to the
+            four output elements.
+      \item Predict qualitatively how the arithmetic intensity changes
+            compared to Program~\ref{prog:cuda-tiled}.
+      \item \textit{(Optional)} Compile and run your kernel; report the
+            achieved GFLOP/s and compare with Table~\ref{tab:cuda-bench}.
+    \end{enumerate}
+  }
+
+\end{ppexercises}
+\section{CUDA API Quick Reference}
+\label{sec:cheatsheet}
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\caption{CUDA API cheatsheet.}
+\label{tab:cheatsheet}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+\textbf{Task} & \textbf{Function / Syntax} \\
+\midrule
+Allocate GPU memory       & \ppinline{cudaMalloc(\&ptr, bytes)} \\
+Free GPU memory           & \ppinline{cudaFree(ptr)} \\
+Copy Host $\to$ Device    & \ppinline{cudaMemcpy(d, h, b, H2D)} \\
+Copy Device $\to$ Host    & \ppinline{cudaMemcpy(h, d, b, D2H)} \\
+Launch kernel             & \ppinline{kernel<<<grid, block>>>(args)} \\
+Synchronise host + device & \ppinline{cudaDeviceSynchronize()} \\
+Init constant memory      & \ppinline{cudaMemcpyToSymbol(sym, src, b)} \\
+Block-level barrier       & \ppinline{\_\_syncthreads()} \\
+Global thread index (1D)  & \ppinline{blockIdx.x * blockDim.x + tx} \\
+Ceiling division          & \ppinline{(N + tpb - 1) / tpb} \\
+Async copy (stream)       & \ppinline{cudaMemcpyAsync(d,s,b,dir,st)} \\
+Pinned host alloc         & \ppinline{cudaMallocHost(\&ptr, bytes)} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+
+
+\begin{table}[!htbp]
+\centering
+\caption{Contributions.}
+\label{tab:cheatsheet}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+\textbf{Name} & \textbf{Section} \\
+\midrule
+
+Abhinav Bansal 2023ME10128     & \ppinline 1.1, .1.2, .13 \\
+Shahid Khan 2022EE11163      & \ppinline 1.4, 1.5, 1.6 \\
+Akshat Bhasin 2022EE31996      & \ppinline 1.7, 1.8, 1.9 \\
+Kunal Dhyani 2025MCS2112      & \ppinline 1.10, 1.11 \\
+Utkarsh Tripathi 2025MCS2014          & \ppinline 1.12, 1.13 \\
+ 
+\bottomrule
+\end{tabularx}
+\end{table}
