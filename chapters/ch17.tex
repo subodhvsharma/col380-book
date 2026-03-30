@@ -1,0 +1,368 @@
+\chapter{CUDA Atomics \& Matrix Multiplication}
+\label{ch:cuda-atomics-matmul}
+
+\section{Learning Outcomes}
+
+This chapter focuses on CUDA atomics, streams, asynchronous data transfer, and matrix multiplication on
+the GPU.
+
+This chapter explains:
+\begin{itemize}
+  \item what an atomic operation guarantees, and why atomics are useful in reductions,
+  \item how CUDA streams allow overlap between data transfer and computation,
+  \item why the naive matrix-multiplication kernel performs many repeated global-memory loads, and
+  \item how tiling with shared memory reduces redundant memory traffic.
+\end{itemize}
+
+\section{Atomic Operations}
+\label{sec:cuda-atomics}
+
+Atomic operations are especially useful when multiple threads contribute to a shared
+result. Typical examples include counters, histograms, locks, and reductions.
+CUDA provides several atomic primitives:
+
+\begin{itemize}
+  \item \ppinline{atomicAdd(addr, val)}: add \ppinline{val} to \ppinline{*addr}.
+  \item \ppinline{atomicSub(addr, val)}: subtract \ppinline{val} from \ppinline{*addr}.
+  \item \ppinline{atomicExch(addr, val)}: replace the old value with \ppinline{val}.
+  \item \ppinline{atomicCAS(addr, expected, desired)}: compare-and-swap; write
+    \ppinline{desired} only if the current value equals \ppinline{expected}.
+  \item \ppinline{atomicMin} and \ppinline{atomicMax}: keep the minimum or maximum value.
+\end{itemize}
+
+\begin{ppnote}:
+
+The lecture highlights an important performance point: the latency of an atomic operation
+depends on where it is applied. An atomic on \ppterm{shared memory} is usually
+faster than an atomic on \ppterm{global memory}, because shared memory is
+on-chip and local to a thread block. Global atomics may serialize more heavily
+when many blocks contend for the same address.
+\end{ppnote}
+
+\begin{ppprogram}{Reduction using shared-memory and global-memory atomics}{prog:cuda-atomic-reduce}
+\begin{lstlisting}[language=C++]
+__global__ void sumReduce(int *input, int *result, int n) {
+    __shared__ int partialSum;
+
+    if (threadIdx.x == 0) partialSum = 0;
+    __syncthreads();
+
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        atomicAdd(&partialSum, input[i]);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        atomicAdd(result, partialSum);
+    }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+This kernel performs a two-level reduction. First, threads within a block add
+their contributions into the block-local variable \ppinline{partialSum}. Then
+thread~0 of each block adds that block's total into the final global result.
+
+\begin{ppnote}:
+
+\textbf{Keyword guide for Program~\ref{prog:cuda-atomic-reduce}:}
+\begin{itemize}
+  \item \ppinline{\_\_global\_\_}: declares a CUDA kernel. The function is launched
+    from the host and runs on the GPU.
+  \item \ppinline{\_\_shared\_\_}: places \ppinline{partialSum} in shared memory, so
+    all threads of the same block can access it.
+  \item \ppinline{threadIdx.x}: the thread's local index within its block.
+  \item \ppinline{blockIdx.x}: the block's index within the grid.
+  \item \ppinline{blockDim.x}: the number of threads per block in the
+    \ppinline{x} dimension.
+  \item \ppinline{i = blockIdx.x * blockDim.x + threadIdx.x}: converts
+    block-local indexing into a global thread index.
+  \item \ppinline{atomicAdd(\&partialSum, input[i])}: many threads safely
+    accumulate into the same shared-memory location.
+  \item \ppinline{\_\_syncthreads()}: a block-wide barrier. The first barrier
+    ensures \ppinline{partialSum} is initialized before use; the second ensures
+    all block contributions are visible before thread~0 writes the block result.
+  \item \ppinline{atomicAdd(result, partialSum)}: safely merges one block's
+    partial result into the final global sum.
+\end{itemize}
+\end{ppnote}
+
+\begin{pppitfall}:
+
+Atomics provide correctness, not speed by themselves. If too many threads update
+the same address, contention can become a bottleneck. A common pattern is
+therefore to reduce locally in shared memory first, then perform fewer global
+atomics.
+\end{pppitfall}
+
+\section{CUDA Streams and Asynchronous Copy}
+\label{sec:cuda-streams-async}
+
+A \ppterm{CUDA stream} is an ordered sequence of GPU operations. Inside one
+stream, operations execute in issue order. Across different streams, operations
+may overlap if the hardware has enough resources.
+
+The lecture's main message is not only that streams exist, but also why they are
+useful: without explicit streams, memory copies and kernels often behave like a
+single serialized pipeline. With multiple streams, we can overlap:
+\begin{itemize}
+  \item host-to-device transfers,
+  \item kernel execution, and
+  \item device-to-host transfers.
+\end{itemize}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=1\textwidth]{images/stream.png}
+    \caption{Basic overlap pattern with streams}
+\end{figure}
+
+\begin{ppkey}:
+
+Streams are valuable because they let the programmer build a pipeline. While one
+chunk of data is being processed on the GPU, another chunk may already be moving
+between host and device.
+\end{ppkey}
+
+\section{Matrix Multiplication}
+\label{sec:cuda-matmul}
+
+Matrix multiplication as a running example:
+\[
+P = M \times N
+\]
+where. each matrix has size \ppinline{WIDTH x WIDTH}.
+
+For the output element at row \ppinline{i} and column \ppinline{j},
+\[
+P[i][j] = \sum_{k=0}^{\texttt{WIDTH}-1} M[i][k] \cdot N[k][j].
+\]
+
+In the naive GPU implementation, one thread computes one output element. This
+mapping is easy to understand, but it repeatedly loads data from global memory:
+each row element of \ppinline{M} and each column element of \ppinline{N} may be
+fetched many times by different threads.
+
+\subsection{Matrix Multiplication on the Host}
+\label{ssec:matmul-host}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\textwidth]{images/matmul_host.png}
+    \caption{Host-side matrix multiplication}
+\end{figure}
+
+
+\begin{ppprogram}{Host-side matrix multiplication}{prog:matmul-host}
+\begin{lstlisting}[language=C++]
+void MatrixMulOnHost(float* M, float* N, float* P, int Width) {
+    for (int i = 0; i < Width; ++i)
+        for (int j = 0; j < Width; ++j) {
+            double sum = 0;
+            for (int k = 0; k < Width; ++k) {
+                double a = M[i * Width + k];
+                double b = N[k * Width + j];
+                sum += a * b;
+            }
+            P[i * Width + j] = sum;
+        }
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}:
+    
+\textbf{Keyword guide for Program~\ref{prog:matmul-host}:}
+\begin{itemize}
+  \item \ppinline{Width}: the number of rows and columns in each square matrix.
+  \item \ppinline{i}: row index of the output matrix \ppinline{P}.
+  \item \ppinline{j}: column index of the output matrix \ppinline{P}.
+  \item \ppinline{k}: inner-product index. It walks across row \ppinline{i} of
+    \ppinline{M} and down column \ppinline{j} of \ppinline{N}.
+  \item \ppinline{M[i * Width + k]}: row-major access to element \ppinline{M[i][k]}.
+  \item \ppinline{N[k * Width + j]}: row-major access to element \ppinline{N[k][j]}.
+  \item \ppinline{sum}: accumulator for one dot product.
+  \item \ppinline{P[i * Width + j] = sum}: stores the completed output element.
+\end{itemize}
+\end{ppnote}
+
+The three nested loops make the data reuse pattern clear. For a fixed output
+entry \ppinline{P[i][j]}, the code scans one complete row of \ppinline{M} and
+one complete column of \ppinline{N}.
+
+\subsection{Matrix Multiplication on the Device}
+\label{ssec:matmul-device}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\textwidth]{images/matmul_device.png}
+    \caption{Device-side matrix multiplication}
+\end{figure}
+
+
+\begin{ppprogram}{Naive device-side matrix multiplication}{prog:matmul-device-naive}
+\begin{lstlisting}[language=C++]
+__global__ void MatrixMulKernel(float* dM, float* dN, float* dP, int Width) {
+    
+    float Pvalue = 0;
+    for (int k = 0; k < Width; ++k) {
+        float Melement = dM[threadIdx.y * Width + k];
+        float Nelement = dN[k * Width + threadIdx.x];
+        Pvalue += Melement * Nelement;
+    }
+    dP[threadIdx.y * Width + threadIdx.x] = Pvalue;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}:
+
+\textbf{Keyword guide for Program~\ref{prog:matmul-device-naive}:}
+\begin{itemize}
+  \item \ppinline{dM}, \ppinline{dN}, \ppinline{dP}: device pointers to matrices
+    stored in GPU global memory.
+  \item \ppinline{threadIdx.y}: the thread's row coordinate within the block.
+  \item \ppinline{threadIdx.x}: the thread's column coordinate within the block.
+  \item \ppinline{Pvalue}: the output value computed by this one thread.
+  \item \ppinline{Melement}: one element from the selected row of \ppinline{dM}.
+  \item \ppinline{Nelement}: one element from the selected column of \ppinline{dN}.
+  \item \ppinline{Pvalue += Melement * Nelement}: one step of the dot product.
+  \item \ppinline{dP[threadIdx.y * Width + threadIdx.x] = Pvalue}: writes the
+    final result for the thread's output position.
+\end{itemize}
+\end{ppnote}
+
+This kernel uses only
+\ppinline{threadIdx.x} and \ppinline{threadIdx.y}. That means it should be read
+as the \emph{simplified mapping idea}: thread \ppinline{(i, j)} computes
+\ppinline{P[i][j]}. A fully general implementation would also use
+\ppinline{blockIdx} and \ppinline{blockDim} to cover matrices larger than one
+thread block.
+
+\begin{pppitfall}:
+
+The naive kernel is easy to understand but memory-inefficient. Neighboring
+threads often need overlapping data, yet each thread fetches its own values from
+global memory again. This repeated traffic is the reason tiling helps so much.
+\end{pppitfall}
+
+\subsection{Matrix Multiplication with Tiling and Shared Memory}
+\label{ssec:matmul-tiled}
+
+The idea is to divide the
+output matrix into tiles of size \ppinline{TILE\_WIDTH x TILE\_WIDTH}, and to let
+one thread block compute one output tile.
+
+For a block with coordinates \ppinline{(blockIdx.x, blockIdx.y)} and a thread
+inside that block with local coordinates \ppinline{(threadIdx.x, threadIdx.y)},
+the output position is:
+\[
+\texttt{row} = \texttt{blockIdx.y} \times \texttt{TILE\_WIDTH} + \texttt{threadIdx.y}
+\]
+\[
+\texttt{col} = \texttt{blockIdx.x} \times \texttt{TILE\_WIDTH} + \texttt{threadIdx.x}
+\]
+
+Each phase of the tiled algorithm loads:
+\begin{itemize}
+  \item one tile of \ppinline{dM} into shared memory, and
+  \item one tile of \ppinline{dN} into shared memory.
+\end{itemize}
+
+Threads then reuse these cached values to accumulate a partial dot product
+before loading the next pair of tiles.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=.6\textwidth]{images/matmul_tiled.png}
+    \caption{On Device Matrix Multiplication - with Tiling and Shared Memory}
+\end{figure}
+
+\begin{ppprogram}{Tiled matrix multiplication using shared memory}{prog:matmul-device-tiled}
+\begin{lstlisting}[language=C++]
+#define TILE_WIDTH 16
+
+__global__ void MatrixMulTiled(float* dM, float* dN, float* dP, int Width) {
+    __shared__ float Ms[TILE_WIDTH][TILE_WIDTH];
+    __shared__ float Ns[TILE_WIDTH][TILE_WIDTH];
+
+    int bx = blockIdx.x, by = blockIdx.y;
+    int tx = threadIdx.x, ty = threadIdx.y;
+
+    int row = by * TILE_WIDTH + ty;
+    int col = bx * TILE_WIDTH + tx;
+
+    float Pvalue = 0.0f;
+    int phases = (Width + TILE_WIDTH - 1) / TILE_WIDTH;
+
+    for (int phase = 0; phase < phases; ++phase) {
+        int mCol = phase * TILE_WIDTH + tx;
+        int nRow = phase * TILE_WIDTH + ty;
+
+        if (row < Width && mCol < Width)
+            Ms[ty][tx] = dM[row * Width + mCol];
+        else
+            Ms[ty][tx] = 0.0f;
+
+        if (nRow < Width && col < Width)
+            Ns[ty][tx] = dN[nRow * Width + col];
+        else
+            Ns[ty][tx] = 0.0f;
+
+        __syncthreads();
+
+        for (int k = 0; k < TILE_WIDTH; ++k)
+            Pvalue += Ms[ty][k] * Ns[k][tx];
+
+        __syncthreads();
+    }
+
+    if (row < Width && col < Width)
+        dP[row * Width + col] = Pvalue;
+}
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{ppnote}:
+
+\textbf{Keyword guide for Program~\ref{prog:matmul-device-tiled}:}
+\begin{itemize}
+  \item \ppinline{TILE\_WIDTH}: the side length of one tile, and also the block dimension.
+  \item \ppinline{Ms} and \ppinline{Ns}: shared-memory tiles for \ppinline{dM}
+    and \ppinline{dN}.
+  \item \ppinline{bx}, \ppinline{by}: block coordinates in the grid.
+  \item \ppinline{tx}, \ppinline{ty}: thread coordinates inside the block.
+  \item \ppinline{row}, \ppinline{col}: the global output position computed by this thread.
+  \item \ppinline{phase}: identifies which pair of input tiles is currently being processed.
+  \item \ppinline{mCol} and \ppinline{nRow}: global coordinates used to load
+    the next tile from \ppinline{dM} and \ppinline{dN}.
+  \item \ppinline{\_\_syncthreads()} after the loads: ensures every thread has
+    finished populating shared memory before any thread uses the tile.
+  \item \ppinline{Ms[ty][k] * Ns[k][tx]}: multiplies one cached row element with
+    one cached column element.
+  \item \ppinline{\_\_syncthreads()} after the inner loop: prevents any thread
+    from overwriting the shared-memory tiles before all threads are done with them.
+  \item boundary checks such as \ppinline{row < Width}: allow matrices whose
+    dimensions are not exact multiples of \ppinline{TILE\_WIDTH}.
+\end{itemize}
+\end{ppnote}
+
+\begin{ppkey}:
+
+Tiling improves performance because many threads in a block reuse the same input
+data after it has been loaded once into shared memory. This reduces expensive
+global-memory traffic and is one of the most important optimization patterns in
+CUDA programming.
+\end{ppkey}
+
+\section{Key Takeaways}
+
+\begin{itemize}
+  \item Atomics solve concurrent update problems by making a memory update indivisible.
+  \item Shared-memory atomics are often cheaper than global-memory atomics.
+  \item Streams allow the GPU work queue to be organized so transfer and computation can overlap.
+  \item \ppinline{cudaMemcpyAsync} initiates a non-blocking copy from the CPU's perspective.
+  \item In naive matrix multiplication, one thread computes one output element, but global-memory traffic is high.
+  \item Tiling uses shared memory to load reusable blocks of data and greatly reduces redundant loads.
+\end{itemize}
