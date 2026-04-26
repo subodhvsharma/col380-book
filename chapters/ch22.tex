@@ -1,0 +1,856 @@
+\chapter{Isoefficiency and the PRAM Model of Computation}
+\label{ch:isoefficiency-pram}
+
+This lecture closes our discussion of performance metrics by introducing
+the \ppterm{isoefficiency function}, the
+last of the scalability tools we will need, and grounds everything
+developed so far in a single end-to-end worked example (parallel matrix
+multiplication). It then opens the final module of the course,
+\emph{parallel algorithms}, by laying down the
+\ppterm{PRAM} model of computation and analysing our first
+algorithm, parallel addition under that model.
+
+%=============================================================================
+\section{Recap: cost, efficiency, and overheads}
+\label{sec:recap}
+
+Before we move on, let us restate what we have built up in the previous
+lectures.
+
+An algorithm is \emph{cost optimal} when, asymptotically, it does no
+more work than a sequential processor would. Concretely, we want the
+cost $C_{P} = P\,T_{P}$ of a parallel execution to grow no faster than
+the sequential workload $T_{1}$. One has to be aware of the cost
+inefficiencies that can creep into an algorithm inadvertently, often
+because the algorithm designer did not pay enough attention to the
+architecture.
+
+Efficiency, as we saw, is a closely related notion. Efficiency is
+\emph{perfect} when the cost on the parallel system equals the cost on
+the sequential system. Equivalently, the parallelisation overhead does
+not grow too fast with $P$; ideally it stays constant in $P$, so that
+it can be ignored as the processor count is scaled up.
+
+\begin{ppkey}
+\\
+The true running time of a multiprocessor execution decomposes as
+\[
+  T_{P} \;=\; T_{\text{comp}} \;+\; T_{\text{comm}}
+               \;+\; T_{\text{sync}} \;+\; T_{\text{idle}},
+\]
+where $T_{\text{comp}}$ is the useful computation and the remaining
+three terms: communication, synchronisation, and idling,
+constitute \emph{overhead}.
+\end{ppkey}
+
+Raw speedup numbers are therefore misleading on their own. A parallel
+system's performance depends on \emph{both} the resources thrown at the
+problem and the size of the problem, so scalability must be discussed in
+both dimensions. We isolated two parameters.
+
+\begin{description}
+  \item[Strong scaling.] The problem size is held fixed and only the
+        number of processors varies. Ideal strong scaling corresponds to
+        \begin{equation}
+          T_{P} = \frac{T_{1}}{P}.
+          \label{eq:strong-scaling}
+        \end{equation}
+        Strong scaling eventually breaks down because
+        $T_{\text{comm}}$, $T_{\text{sync}}$, and $T_{\text{idle}}$
+        grow with $P$ while the useful work does not.
+
+  \item[Weak scaling.] The problem size and the processor count are
+        varied together, so that each processor's local workload stays
+        constant at $m$. Adding more processors then handles
+        proportionally more total work without increasing runtime.
+        If the total runtime stays approximately constant in $P$, the
+        system scales well. Formally, ideal weak scaling requires
+        \begin{equation}
+          T(mp, P) = T(m, 1),
+          \label{eq:weak-scaling}
+        \end{equation}
+        or at least that $T(mp,P)$ remains approximately constant in
+        $P$.
+\end{description}
+
+Two laws captured these behaviours quantitatively. \ppemph{Amdahl's
+law} fixes the problem size and adds resources;
+speedup eventually saturates and efficiency drops because the overheads
+grow with the resources while the useful work does not. Amdahl therefore
+gives an upper bound on achievable speedup under strong scaling.
+
+\begin{ppkey}[title={Amdahl's Law}]
+\\
+Assuming a fixed problem size, where fraction $f$ of the sequential work
+is inherently serial and $(1-f)$ is parallelisable, the parallel running
+time is
+\begin{equation}
+  T_{P} \;=\; T_{1}\!\left(f + \frac{1-f}{P}\right),
+  \label{eq:amdahl-time}
+\end{equation}
+and the speedup is
+\begin{equation}
+  S_{P} \;=\; \frac{1}{f + \dfrac{1-f}{P}}.
+  \label{eq:amdahl-speedup}
+\end{equation}
+As $P \to \infty$, the speedup saturates at
+\begin{equation}
+  S_{\infty} \;=\; \frac{1}{f}.
+  \label{eq:amdahl-limit}
+\end{equation}
+With only 10\% sequential work ($f = 0.1$), the maximum possible
+speedup is 10, regardless of how many processors are added.
+
+\textbf{Takeaway:} improving the parallel part is not enough if the
+serial part remains significant.
+\end{ppkey}
+
+\vspace{0.8em}
+\begin{center}
+  \includegraphics[width=0.82\linewidth]{figures/fig_amdahl.pdf}
+  \captionof{figure}{Amdahl's Law: speedup $S_{P}$ versus processor
+    count $P$ for five values of the serial fraction $f$. Each curve
+    flattens to its asymptote $S_{\infty} = 1/f$ (dotted horizontal
+    lines). With even 10\% serial work ($f = 0.1$) the maximum
+    achievable speedup is 10 regardless of how many processors are
+    added. The grey dashed line shows the ideal linear speedup
+    $S_{P} = P$ attained only when $f = 0$.}
+  \label{fig:amdahl}
+\end{center}
+\vspace{0.4em}
+
+\ppemph{Gustafson's law}, by contrast, studies
+speedup under a \emph{scaled-up} workload. As the problem grows
+alongside the resources, the inherent serial fraction shrinks, and
+throwing more processors at a simultaneously larger problem exposes
+more parallelism. Writing $f$ for the fraction of the parallel-system
+running time spent on the serial component and $(1-f)$ for the fraction
+spent on the parallel component, Gustafson's speedup is
+\begin{equation}
+  S_{P}^{\text{Gus}} \;=\; f \,+\, (1-f)\,P \;=\; P \,-\, (P-1)\,f.
+  \label{eq:gustafson}
+\end{equation}
+Increasing the problem size decreases the inherent serial fraction, so
+increasing both the processor count and the problem size together yields
+greater parallel benefit. That is the bottom line of Gustafson's law.
+
+\begin{ppnote}
+\\
+Amdahl's and Gustafson's laws describe genuinely different paradigms,
+and a solution should be analysed through \emph{both}. Amdahl's law is
+not wrong, it is incomplete when the problem size is allowed to grow.
+Neither law alone gives a complete picture.
+\end{ppnote}
+
+%=============================================================================
+\section{The isoefficiency function}
+\label{sec:isoefficiency}
+
+Amdahl's and Gustafson's laws speak to speedup. A designer usually
+wants to answer a sharper question.
+
+\begin{ppdefn}
+\\
+Suppose an algorithm achieves some efficiency $E$ on a parallel system.
+By how much must the workload $W$ grow when more processors are added,
+in order to \emph{keep $E$ constant}? The function $W = W(P)$ that
+answers this question is called the \ppterm{isoefficiency
+function} of the algorithm.
+\end{ppdefn}
+
+Gustafson may tell us that speedup is great; it does not tell us by what
+factor the workload must grow to \emph{sustain} efficiency as we scale
+out. The isoefficiency function does. This is where the time spent in
+overheads starts to matter in a direct, quantitative way.
+
+\subsection{Derivation}
+\label{subsec:iso-derivation}
+
+Write $T_{o}$ for the total overhead time across all processors. By
+definition,
+\begin{equation}
+  T_{o} \;=\; P\,T_{P} \,-\, T_{1}.
+  \label{eq:overhead-def}
+\end{equation}
+That is, the overhead is the difference between what the parallel system
+spends in aggregate and what a single processor would have spent.
+Substituting~\eqref{eq:overhead-def} into the definition of efficiency
+gives
+\begin{equation}
+  E \;=\; \frac{T_{1}}{P\,T_{P}}
+      \;=\; \frac{T_{1}}{T_{1} + T_{o}}.
+  \label{eq:efficiency-with-overhead}
+\end{equation}
+Note that $T_{o}$ depends on \emph{both} $P$ and the problem size $W$.
+Efficiency collapses precisely when $T_{o}$ grows comparable to, or
+larger than, the useful workload.
+
+Identify the workload with the sequential time, $W = T_{1}$. (The two
+are used interchangeably; they need not be identical in general but
+coincide in every example we meet.) Solving
+\eqref{eq:efficiency-with-overhead} for $W$ at a fixed target
+efficiency $E_{c}$ gives
+\begin{equation}
+  W \;=\; \frac{E_{c}}{1-E_{c}}\,T_{o}(W,P)
+      \;=\; \Theta\!\bigl(T_{o}(W,P)\bigr).
+  \label{eq:isoefficiency}
+\end{equation}
+This is the isoefficiency function. It gives the rate at which the
+problem size must grow as a function of $P$ to hold $E$ constant.
+The constant $E_{c}/(1-E_{c})$ is pinned down once a target efficiency
+is chosen; for $E_{c} = 1/2$, the condition becomes $T_{o} \le W$.
+
+\begin{ppnote}
+\\
+Equation~\eqref{eq:isoefficiency} is a \emph{lower bound} on how fast
+$W$ must grow. If $W$ grows slower than $T_{o}$, efficiency falls. If
+$W$ grows faster than $T_{o}$, efficiency may improve. Not always,
+but in many common regimes including the matrix-multiplication example
+studied below.
+\end{ppnote}
+
+A smaller (slower-growing) isoefficiency function means the system
+scales better: it is cheaper, in extra work, to maintain efficiency
+when processors are added.
+
+\subsection{A worked sanity check}
+\label{subsec:iso-sanity}
+
+Suppose we want $E = 0.8$ and that for our system the overhead is a
+function purely of the processor count, $T_{o} = T_{o}(P)$. This
+corresponds to a regime where synchronisation and communication dominate
+computation overhead. If computation overhead were also significant,
+the problem size would appear in $T_{o}$ as well. Plugging $E = 0.8$
+into~\eqref{eq:isoefficiency}:
+\[
+  W \;=\; \tfrac{0.8}{0.2}\,T_{o}(P) \;=\; 4\,T_{o}(P)
+      \;=\; \Theta\bigl(T_{o}(P)\bigr).
+\]
+Given a concrete $T_{o}(P)$ we can now answer: ``if I double or
+quadruple the number of processors, by how much must the workload
+grow?'' Substitute the specific $T_{o}$ formula and read off the
+answer. The interpretation: if the problem size grows \emph{slower}
+than this, efficiency will fall; if it grows \emph{faster}, efficiency
+may improve.
+
+%=============================================================================
+\section{On idling, briefly}
+\label{sec:idling}
+
+Before moving to a full worked example, a natural question: does
+$T_{\text{idle}}$ ever actually matter? Yes, it is inevitable, and
+it is a function of how the parallel system is orchestrated.
+
+\begin{ppexample}
+\\
+Consider the simplest possible case, \ppterm{parallel sum}: sum an array of $n$ elements where $n = 2^{k}$. We start with
+$n$ processing elements; in the first step every processor reads one
+element into its local memory. In each subsequent phase only half as
+many processors participate in the addition; the rest idle. After
+$\log_{2} n$ phases, the sum resides on a single processor.
+\end{ppexample}
+
+Cost is not purely computational. It is also an energy cost. Even a
+processor waiting on I/O continues to draw power; and if that processor
+lies on the hot path of the computation, the system makes no forward
+progress until it unblocks. Idling is rarely the dominant term, but it
+can never be safely dropped from the decomposition.
+
+%=============================================================================
+\section{A detailed example: parallel matrix multiplication}
+\label{sec:matmul}
+
+We now put every metric we have developed to work on a single example:
+multiplying two $n \times n$ matrices.
+
+\subsection{Setup}
+\label{subsec:matmul-setup}
+
+The sequential running time of the standard algorithm is
+\begin{equation}
+  T_{1} \;=\; n^{3}.
+  \label{eq:matmul-t1}
+\end{equation}
+Assume that on $P$ processors the parallel running time has the form
+\begin{equation}
+  T_{P} \;=\; \frac{n^{3}}{P} \,+\, n \,+\, c\,\log P,
+  \label{eq:matmul-tp}
+\end{equation}
+where $n^{3}/P$ captures the perfectly parallelisable computation,
+$n$ captures a sequential input-reading phase, and $c\,\log P$ captures
+a tree-like communication/aggregation overhead. In the numerical
+estimates that follow we take $c = 1000$.
+
+\vspace{0.8em}
+\begin{center}
+  \includegraphics[width=0.80\linewidth]{figures/fig_matmul_runtime.pdf}
+  \captionof{figure}{Runtime decomposition for parallel matrix
+    multiplication ($n = 1000$, $c = 1000$).
+    \textbf{View~1 (top):} absolute runtime as $P$ doubles from 1
+    to~128. The $n^{3}/P$ computation term dominates and runtime halves
+    nearly ideally at each step, from 1\,000\,M down to 8\,M,
+    confirming near-ideal strong scaling at this problem size.
+    \textbf{View~2 (bottom, zoomed in):} overhead components only.
+    Communication ($c\log P$, dark red) grows linearly with $P$ while
+    the sequential input-reading term ($n$, orange) stays constant.
+    Both together are negligible relative to the total runtime in
+    View~1, explaining why efficiency stays near one.}
+  \label{fig:matmul-runtime}
+\end{center}
+\vspace{0.4em}
+
+\subsection{Speedup and efficiency via Amdahl's law}
+\label{subsec:matmul-amdahl}
+
+For $n = 1000$, the $n^{3}/P$ term dominates $n + c\,\log P$ for any
+reasonable $P$, so $S_{P} \approx P$ and $E_{P} \approx 1$. To see
+this sharply, apply Amdahl's law. The parallelisable part has cost
+$n^{3}$ and the unparallelisable residual has cost $n$, so
+\[
+  f \;=\; \frac{n}{n^{3}} \;=\; \frac{1}{n^{2}}.
+\]
+For $n = 1000$ this gives $f = 10^{-6}$. Folding the communication
+overhead into the non-scalable budget: for $P = 64$,
+\[
+  n + c\,\log_{2} P \;=\; 1000 + 1000 \times 6 \;=\; 7000,
+\]
+so the effective non-scalable fraction is $7000/10^{9} \approx
+7 \times 10^{-6}$. Plugging into Amdahl's formula yields
+$S_{64} \approx 63$ and efficiency near one. No matter how you scale
+up, speedup looks essentially ideal.
+
+\begin{ppnote}
+\\
+When the computation grows cubically in $n$ and the overhead grows only
+linearly in $n$ and $P$, the overhead fraction is tiny and Amdahl's law
+automatically predicts near-ideal speedup. This is the regime visible in
+Figure~\ref{fig:matmul-runtime}, View~2: overhead stays bounded in the
+range of $10^{-2}$ to $10^{-3}$ of total work for concrete inputs.
+\end{ppnote}
+
+\subsection{What happens when the problem is small?}
+\label{subsec:matmul-small-n}
+
+Amdahl told us the speedup is ideal, but the conclusion depended on $n$
+being large. Drop $n$ from 1000 to 100, keep $P = 64$:
+\[
+  \frac{n^{3}}{P} \;=\; \frac{10^{6}}{64} \;\approx\; 15\,625,
+  \quad n = 100, \quad c\,\log_{2} P = 6000.
+\]
+So $T_{P} \approx 21\,725$ while $T_{1} = 10^{6}$, giving
+\[
+  S_{64} \;\approx\; 46, \qquad E_{64} \;\approx\; 0.72,
+\]
+a dramatic drop from near-ideal. The serial fraction has risen from
+$10^{-6}$ to about $10^{-4}$, and the overhead fraction is now
+comparable to $1/P$.
+
+\begin{ppkey}
+\\
+The same algorithm can look excellent by one metric and mediocre by
+another, depending only on the problem size. Strong scaling is crucially
+a function of how big the problem is, not just of the algorithm
+structure.
+\end{ppkey}
+
+\subsection{Strong scaling}
+\label{subsec:matmul-strong}
+
+Strong scaling is precisely what Amdahl's law captures. At $n = 1000$
+the serial fraction is $10^{-6}$ and the algorithm scales very well:
+overheads grow far slower than the computation. At $n = 100$ the same
+algorithm degrades noticeably at $P = 64$. Strong scaling is good for
+this algorithm, but only when the problem is kept large.
+
+\subsection{Weak scaling}
+\label{subsec:matmul-weak}
+
+For weak scaling we fix the per-processor workload at $10^{6}$
+operations. Adding more processors means proportionally enlarging the
+problem:
+
+\begin{itemize}
+  \item $P = 1$: total workload $= n^{3} = 10^{6}$, so $n = 100$
+        and $T_{1} = 10^{6}$.
+  \item $P = 8$: total workload $= 8 \times 10^{6}$, so $n = 200$ and
+        \begin{align*}
+          T_{8} &= \tfrac{200^{3}}{8} + 200 + 1000\log_{2} 8 \\
+                &= 10^{6} + 200 + 3000 \;\approx\; 10^{6} + 3200.
+        \end{align*}
+  \item $P = 64$: total workload $= 64 \times 10^{6}$, so $n = 400$ and
+        \begin{align*}
+          T_{64} &= \tfrac{400^{3}}{64} + 400 + 1000\log_{2} 64 \\
+                 &= 10^{6} + 400 + 6000 \;\approx\; 10^{6} + 6400.
+        \end{align*}
+\end{itemize}
+
+The runtime is essentially constant in $P$, and the overhead grows only
+logarithmically. The useful work per processor stays constant; the added
+overhead $c \log P$ is negligible relative to $10^{6}$, so the
+algorithm scales excellently under weak scaling.
+
+Gustafson's law gives a compact statement of the same result. For
+$P = 64$ the serial-plus-communication part is $400 + 6000 = 6400$ out
+of a total $\approx 10^{6}$:
+\[
+  f \;\approx\; \frac{6400}{10^{6}} \;\approx\; 6.4 \times 10^{-3}.
+\]
+Gustafson's speedup~\eqref{eq:gustafson} is then essentially $P$, and
+efficiency is near one under joint problem/processor scaling. Gustafson
+is capturing weak scalability here; the serial fraction stays below
+$10^{-2}$ no matter how the problem or processor count is scaled for
+this example.
+
+\subsection{Isoefficiency of the matrix-multiplication algorithm}
+\label{subsec:matmul-iso}
+
+Finally, the isoefficiency analysis. From
+\eqref{eq:overhead-def} and \eqref{eq:matmul-tp},
+\begin{align}
+  T_{o}(n,P) &= P\,T_{P} \,-\, T_{1}
+              \;=\; P\!\left(\frac{n^{3}}{P} + n + c\,\log P\right) - n^{3}
+              \nonumber\\
+             &=\; n P \,+\, c\,P\log P.
+  \label{eq:matmul-to}
+\end{align}
+Setting $W = n^{3} = \Theta(T_{o})$ and asking which term of
+\eqref{eq:matmul-to} dominates along the isoefficiency curve: suppose
+it is $nP$. Then
+\[
+  n^{3} \;=\; \Theta(nP),
+  \qquad n^{2} \;=\; \Theta(P),
+  \qquad n \;=\; \Theta\!\bigl(\sqrt{P}\bigr).
+\]
+This is self-consistent: along $n = \Theta(\sqrt{P})$ we have
+$nP = \Theta(P^{3/2})$ and $cP\log P = \Theta(P \log P)$.
+Since $P^{3/2}$ grows faster than $P \log P$ for large $P$, the $nP$
+term dominates and substituting back gives
+\begin{equation}
+  \boxed{\; W \;=\; n^{3} \;=\; \Theta\!\bigl(P^{3/2}\bigr). \;}
+  \label{eq:matmul-iso-result}
+\end{equation}
+
+\begin{ppnote}
+\\
+Ideal isoefficiency is $W = \Theta(P)$: each additional processor needs
+only a linearly larger problem. Our algorithm demands
+$W = \Theta(P^{3/2})$, which is decent but not ideal. Had the result
+been $\Theta(P^{2})$ or worse, a quadratic blowup in problem size per
+extra processor would be required just to hold efficiency constant.
+\end{ppnote}
+
+One subtlety raised in lecture: the workload per processor is also
+\emph{upper-}bounded in practice. Beyond a certain point, raising the
+per-processor workload causes local computation overheads to rise
+(cache pressure, memory-hierarchy effects), so one cannot keep scaling
+the problem upward indefinitely to compensate for a poor isoefficiency
+function.
+
+%=============================================================================
+\section{An aside: super-linear speedups}
+\label{sec:superlinear}
+
+A student raised a natural question during this discussion: if speedup
+is theoretically bounded above by $P$, why do we sometimes observe
+\ppterm{super-linear speedups} in practice
+, including cases where $S_{P} > P$?
+
+The bound $S_{P} \le P$ is an asymptotic statement under the standard
+cost model. In practice two effects can push observed speedups past it.
+
+\begin{description}
+  \item[Cache-hierarchy effects.] When a problem is partitioned across
+        processors, each processor's working set shrinks. If the shrunk
+        working set now fits in a faster cache level that the full
+        problem did not, the per-access cost drops dramatically. The
+        cost model treats every memory access as constant time, so this
+        saving is invisible to the model.
+  \item[Topology-aware data layout.] Data layouts aligned with NUMA
+        domains, SIMD lanes, or vector registers can unlock additional
+        throughput that a pure algorithmic analysis cannot see.
+\end{description}
+
+\begin{ppnote}
+\\
+Super-linear speedup is not a contradiction of the theory, it is a
+signal that the cost model is missing a phenomenon the real hardware
+exhibits. When reporting super-linear speedups, identify which
+architectural effect is responsible and check whether it is
+reproducible across working-set sizes. A super-linear speedup that
+appears only for one particular input size is rarely a robust
+algorithmic claim.
+\end{ppnote}
+
+%=============================================================================
+\section{The PRAM model of computation}
+\label{sec:pram}
+
+We now move to the final module of the course, \emph{parallel
+algorithms}. The coming chapters will be more theoretical than what
+came before: we design algorithms with an eye on their work, span, and
+optimality, and we use the performance metrics just consolidated to
+analyse them. To do that we first need a clean model of computation.
+
+\begin{ppdefn}
+\\
+The \ppterm{PRAM model} (Parallel Random-Access Machine)
+lifts the familiar RAM model of sequential computation into a parallel
+setting. It assumes:
+\begin{itemize}
+  \item a \emph{synchronous} shared memory, accessed in lock-step;
+  \item an arbitrary number of processors, each with a unique
+        identifier;
+  \item unlimited local memory for each processor; and
+  \item constant-time access to any shared memory location.
+\end{itemize}
+Processors execute in synchronous rounds. The cost, work, and time of a
+PRAM algorithm are all computed by looking at the \emph{longest-running
+processor} in each round, since that processor dominates.
+\end{ppdefn}
+
+The PRAM is a shared-memory model. To apply an analogous model to
+message-passing systems, one must add the constraint that inter-process
+messages are upper-bounded in size, so that constant-time delivery
+remains a reasonable idealisation. You cannot claim that ``processors
+$i$ and $j$ communicate a petabyte of data in constant time'' and
+expect the model to remain useful.
+
+\begin{pppitfall}
+The PRAM is a model for \emph{analysis}, not a blueprint for
+\emph{implementation}. The EREW variant defined below is not a
+guarantee that real hardware provides. Most machines do not give EREW
+semantics, and the mismatch is a source of subtle bugs when PRAM
+algorithms are implemented naively.
+\end{pppitfall}
+
+\subsection{Synchronisation variants: EREW, CREW, and CRCW}
+\label{subsec:pram-sync}
+
+When multiple processors might touch the same shared location in the
+same round, the PRAM model requires a rule. The standard rules
+partition into three families.
+
+\begin{description}[style=nextline, leftmargin=1.5em]
+  \item[\ppterm{EREW}: Exclusive Read, Exclusive Write.]
+        At most one processor may read \emph{or} write any given shared
+        location in a given step. This is the tightest, most
+        restrictive model. Some algorithms are designed to operate in
+        EREW mode; real hardware rarely provides EREW guarantees, so
+        EREW is most useful as an analytical lens rather than a recipe
+        for implementation.
+
+  \item[\ppterm{CREW}: Concurrent Read, Exclusive Write.]
+        Many processors may concurrently \emph{read} a location, but
+        only one may \emph{write} to it. Most textbook parallel
+        algorithms are analysed under CREW. The model naturally fits
+        $n$-producer/single-consumer settings and producer--consumer
+        workloads broadly. (The computation a smartphone does constantly
+        is a producer--consumer computation in disguise: applications
+        produce tasks and the user consumes them.)
+
+  \item[\ppterm{CRCW}: Concurrent Read, Concurrent Write.]
+        Any number of processors may concurrently read \emph{or} write
+        the same location. This is the hardest synchronisation model:
+    even under concurrent writes to a single memory location the
+    algorithm's safety must remain intact, a genuinely difficult
+        requirement.
+\end{description}
+
+There is also \ppterm{ERCW} (Exclusive Read, Concurrent
+Write) in principle, but it is less common and practically less
+relevant, so we do not dwell on it.
+
+\begin{ppnote}
+\\
+The four variants are ordered by the amount of computation-per-step
+they permit:
+\begin{align*}
+  \text{EREW} \;\le\; \text{CREW}
+              \;\le\; &\text{Common CRCW} \\
+              \;\le\; &\text{Arbitrary CRCW}
+              \;\le\; \text{Priority CRCW.}
+\end{align*}
+Moving right, each model allows strictly more concurrency per step, at
+the cost of more complex hardware arbitration.
+\end{ppnote}
+
+\vspace{0.8em}
+\begin{center}
+  \includegraphics[width=\linewidth]{figures/fig_pram_ordering.pdf}
+  \captionof{figure}{The PRAM synchronisation hierarchy. Moving left
+    to right, each model permits strictly more concurrent access per
+    step: EREW is the most restrictive (one reader and one writer at a
+    time); Priority CRCW is the most permissive (concurrent reads and
+    writes resolved by processor priority). The ordering reflects
+    increasing hardware arbitration complexity per step. An EREW
+    algorithm can always be run on a CREW machine with no overhead.}
+  \label{fig:pram-ordering}
+\end{center}
+\vspace{0.4em}
+
+\subsection{Resolving concurrent writes}
+\label{subsec:crcw-variants}
+
+When multiple processors write to the same location in the same step
+under CRCW, a scheduler, whether hardware or software, must pick a
+winner. Three canonical disciplines appear.
+
+\begin{description}
+  \item[\ppterm{Common CRCW}.] All writers must write the \emph{same}
+        value. If any writer tries to write a different value, the
+        write does \emph{not succeed} and the location retains its old
+        value. This is the semantics that matters for consensus: if
+        $N-1$ processors all write value $v$ but one writes $v'$, the
+        write fails and the group can detect the disagreement by reading
+        the register back.
+  \item[\ppterm{Priority CRCW}.] A fixed priority order is imposed on
+        processors (conventionally, the lowest-indexed processor wins),
+        and only the highest-priority writer's value is stored.
+  \item[\ppterm{Arbitrary} (or Random) \ppterm{CRCW}.] The scheduler
+        picks an arbitrary writer; that writer's value is stored, and
+        the remaining writes are silently dropped.
+\end{description}
+
+\begin{ppexample}
+\\
+Common CRCW is the right fit for a consensus or leader-election
+computation. Every worker writes the proposed leader's identifier to a
+shared register under the common-write discipline. If all workers agree,
+the write succeeds and consensus is reached. If any worker disagrees,
+the write fails. The group reads back the register, detects the
+disagreement, and retries. A student in the lecture correctly identified
+this as a natural instance of CRCW: in a distributed election every
+process simultaneously signals agreement by writing the same value, and
+the hardware resolves the collision without any one process acting as a
+bottleneck.
+\end{ppexample}
+
+\begin{ppnote}
+\\
+The three CRCW disciplines have different implementation costs. EREW is
+cheapest to implement at the hardware level; Priority CRCW requires the
+most arbitration logic per write. This ordering matters when mapping a
+PRAM algorithm to real hardware.
+\end{ppnote}
+
+%=============================================================================
+\section{Parallel addition under CREW}
+\label{sec:parallel-addition}
+
+With the PRAM model in place we analyse our first parallel algorithm:
+summing $n$ elements of an array under the CREW model. The algorithm is
+a two-phase procedure that successively halves the number of active
+processors.
+
+\subsection{Algorithm}
+\label{subsec:parallel-addition-alg}
+
+Let $n = 2^{k}$. The algorithm operates on an auxiliary array
+\ppinline{B} of the same size as the input array \ppinline{A}.
+
+\begin{ppprogram}{Parallel addition on a CREW PRAM}{prog:parallel-add}
+\begin{lstlisting}[language=C]
+/* Phase 1: copy input into working array B (n processors active) */
+forall i < n {
+    B[i] = A[i];
+    local p = n/2;
+}
+
+/* Phase 2: tree reduction -- halve active processors each step */
+forall i < p {
+    if (p == 0) stop;
+    B[i] = B[2*i] + B[2*i+1];
+    p = p/2;
+}: repeat
+\end{lstlisting}
+\end{ppprogram}
+
+In Phase~1 all $n$ processors run simultaneously: processor $i$ copies
+\ppinline{A[i]} into \ppinline{B[i]}. In Phase~2 the active set halves
+each step: at step $s$, processors $0, \ldots, p/2^{s}-1$ each combine
+two adjacent entries. After $\log_{2} n$ steps, \ppinline{B[0]} holds
+the total sum.
+
+The \ppinline{forall} construct is PRAM pseudocode for a parallel
+\emph{do-all}: every processor in the active set executes the body
+simultaneously in a single synchronous step. This is a CREW
+computation because multiple processors may simultaneously \emph{read}
+distinct entries of \ppinline{B} in Phase~2, while each individual
+\ppinline{B[i]} is written by exactly one processor.
+
+\vspace{0.8em}
+\begin{center}
+  \includegraphics[width=0.88\linewidth]{figures/fig_parallel_add_tree.pdf}
+  \captionof{figure}{Parallel addition tree for $n = 8$ under CREW
+    PRAM. Phase~1 (green leaves): all $n$ processors copy
+    \ppinline{A[i]} into \ppinline{B[i]} simultaneously. Phase~2,
+    step~1 (blue, middle level): $n/2$ active processors each combine
+    two adjacent entries. Phase~2, step~2 (lighter blue): $n/4$ active
+    processors combine pairs of partial sums. After $\log_{2} n = 3$
+    steps the total sum resides at the root (red). The remaining
+    processors are idle in each subsequent step, which is why the cost
+    $C_{n} = n \log n$ is not optimal.}
+  \label{fig:parallel-add-tree}
+\end{center}
+\vspace{0.4em}
+
+\subsection{Analysis}
+\label{subsec:parallel-addition-analysis}
+
+\begin{description}
+  \item[Time.] There are $O(\log n)$ phases, each taking one PRAM
+        step. Hence $T_{n} = O(\log n)$.
+  \item[Work.] The total number of addition operations across all steps
+        is $n/2 + n/4 + \cdots + 1 = n - 1 = O(n)$. This matches the
+        sequential algorithm, so the algorithm is \emph{work optimal}.
+  \item[Speedup.] $S_{n} = T_{1}/T_{n} = n/\log n$.
+    \item[Efficiency.] $E_{n} = S_{n}/n = 1/\log n$. Efficiency decays
+      logarithmically with $n$, so it is sub-optimal.
+  \item[Cost.] $C_{n} = n \cdot T_{n} = n\log n$. The cost is
+        \emph{not} optimal; a cost-optimal algorithm would achieve
+        $C_{n} = O(n)$.
+\end{description}
+
+\begin{ppkey}
+\\
+Parallel addition achieves optimal \emph{work} ($O(n)$) but not
+optimal \emph{cost} ($O(n \log n)$). The gap arises from idling:
+processors that finish their subtree early sit idle for the remainder of
+the $\log n$ rounds. To improve cost-optimality, assign $\log n$
+elements to each of $n/\log n$ processors for a sequential partial sum
+first; these partial sums are then combined in a tree reduction of depth
+$\log(n/\log n)$. This approach achieves both $O(n)$ work and
+$O(\log n)$ time simultaneously. This is the work--time optimal design we
+will revisit in the next chapter.
+\end{ppkey}
+
+%=============================================================================
+\section{Problems and solutions}
+\label{sec:problems}
+
+The following questions were raised during the lecture or are
+representative exercises reinforcing the material in this chapter.
+
+\begin{ppexercises}
+  \ppexercise{Does strong scaling analysis alone tell us whether an
+  algorithm is efficient?
+
+  \textit{Solution.} No. Amdahl's law captures strong scaling (fixed
+  problem size), and even near-ideal strong-scaling speedup
+  ($S_{64} \approx 63$ for matrix multiplication at $n = 1000$) can
+  collapse completely for a smaller input ($S_{64} \approx 46$ at
+  $n = 100$). Performance depends on \emph{both} problem size and
+  processor count; scalability must be analysed through both strong and
+  weak lenses, and ideally through the isoefficiency function as well.}
+
+  \ppexercise{Is speedup bounded above by $P$? Can we observe $S_{P} >
+  P$ in practice?
+
+  \textit{Solution.} Theoretically, under the standard PRAM cost model,
+  $S_{P} \le P$. In practice, super-linear speedup does occur, but it
+  is not a contradiction. It signals that the cost model is missing a
+  real hardware effect. The two most common causes are (1)
+  cache-hierarchy effects: partitioning the data shrinks each
+  processor's working set, which may now fit in a faster cache level;
+  (2) topology-aware data layout: alignment with NUMA domains or SIMD
+  units can unlock throughput invisible to an algorithmic analysis.}
+
+  \ppexercise{Why does the ordering EREW $\le$ CREW $\le$ Common\,CRCW
+  $\le$ Arbitrary\,CRCW $\le$ Priority\,CRCW hold?
+
+  \textit{Solution.} Moving right along the chain, each model permits
+  strictly more concurrency per step (concurrent reads, then concurrent
+  writes with increasingly lenient conflict resolution). More
+  concurrency per step means more computation can be expressed in a
+  constant number of steps, at the cost of more complex hardware
+  arbitration. EREW imposes the strictest hardware constraints;
+  Priority CRCW requires the richest arbitration logic.}
+
+  \ppexercise{Why does the isoefficiency function of the
+  matrix-multiplication algorithm grow as $\Theta(P^{3/2})$ rather than
+  the ideal $\Theta(P)$?
+
+  \textit{Solution.} The overhead for this algorithm is
+  $T_{o} = nP + cP\log P$. Along the isoefficiency curve the dominant
+  term is $nP$, giving $n^{3} = \Theta(nP)$, i.e.\ $n =
+  \Theta(\sqrt{P})$ and $W = n^{3} = \Theta(P^{3/2})$. The overhead
+  grows linearly in both $n$ and $P$, while the workload grows cubically
+  in $n$; the mismatch in growth rates produces the $P^{3/2}$
+  isoefficiency. A different algorithmic decomposition that reduced the
+  $n$-dependent overhead term to $O(1)$ (independent of $n$) would
+  bring the isoefficiency closer to $\Theta(P)$.}
+\end{ppexercises}
+
+%=============================================================================
+\section{Exercises}
+\label{sec:exercises}
+
+\begin{ppexercises}
+  \ppexercise{Derive Gustafson's speedup~\eqref{eq:gustafson} from the
+    definition of the serial fraction $f$ in the parallel-system running
+    time.}
+
+  \ppexercise{For the matrix-multiplication model
+    $T_{P} = n^{3}/P + n + c\,\log P$ with $c = 1000$, compute $S_{P}$
+    and $E_{P}$ at $n = 1000$, $P = 256$. Compare with $n = 100$,
+    $P = 256$ and explain the difference.}
+
+  \ppexercise{Redo the isoefficiency derivation of
+    Section~\ref{subsec:matmul-iso} for an algorithm whose overhead is
+    $T_{o} = cn\log P$ (i.e.\ no linear-in-$P$ term). What is $W(P)$?}
+
+  \ppexercise{Show that any EREW PRAM algorithm can be simulated on a
+    CREW PRAM with no asymptotic overhead. Is the converse true in
+    general? Justify your answer.}
+
+  \ppexercise{Design a Common-CRCW algorithm for leader election among
+    $n$ processors, each starting with a distinct identifier. Argue
+    correctness: every processor eventually writes the same value, and
+    the write succeeds.}
+
+  \ppexercise{Consider the parallel-sum algorithm of
+    Program~\ref{prog:parallel-add} on $n = 2^{k}$ inputs with $P = n$
+    CREW PRAM processors. Compute $S_{P}$, $E_{P}$, and cost. Is the
+    algorithm cost-optimal? Determine its isoefficiency function.}
+
+  \ppexercise{Explain why super-linear speedup, when observed, is not a
+    violation of the PRAM cost model but rather a signal that the cost
+    model is missing a phenomenon the real hardware exhibits. Name two
+    such phenomena.}
+\end{ppexercises}
+
+%=============================================================================
+\section{References}
+\label{sec:references}
+
+\begin{enumerate}
+  \item Subodh Sharma. \textit{Introduction to Parallel and Distributed Programming}. Course Slides, Lecture~22: Performance Metrics (summary), Algorithms. IIT Delhi, April 2026.
+  \item Subodh Kumar. \textit{Introduction to Parallel Programming}. Lecture Notes.
+\end{enumerate}
+
+%=============================================================================
+\section{Contribution statement}
+\label{sec:contributions}
+
+This chapter was transcribed and compiled as part of the COL~380
+assignment. Contributions were divided as follows.
+
+\begin{itemize}
+  \item \textbf{[Parth Agrawal]} prepared: recap of cost, efficiency, and
+    overheads (Section~\ref{sec:recap}); the isoefficiency derivation
+    and sanity check (Section~\ref{sec:isoefficiency}).
+  \item \textbf{[Ponnada Rajasree]} prepared: the idling discussion
+    (Section~\ref{sec:idling}); the matrix-multiplication worked
+    example, Sections~\ref{subsec:matmul-setup}--\ref{subsec:matmul-strong}.
+  \item \textbf{[Prakhar Gupta]} prepared: weak scaling and isoefficiency of
+    matrix multiplication
+    (Sections~\ref{subsec:matmul-weak}--\ref{subsec:matmul-iso});
+    the super-linear speedup aside (Section~\ref{sec:superlinear}).
+  \item \textbf{[Aayushya Sahay]} prepared: the PRAM model, synchronisation
+    variants, concurrent-write resolution, and the parallel-addition
+    algorithm and analysis
+    (Sections~\ref{sec:pram}--\ref{sec:parallel-addition}).
+  \item \textbf{[Umesh]} prepared: problems and solutions (Section~\ref{sec:problems});
+    exercises (Section~\ref{sec:exercises}); references and contribution
+    statement (Sections~\ref{sec:references} and~\ref{sec:contributions}).
+\end{itemize}
