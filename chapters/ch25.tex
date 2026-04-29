@@ -1,0 +1,237 @@
+\chapter{Parallel Graph Algorithms}
+\providecommand{\Oh}[1]{\mathcal{O}\!\left(#1\right)}
+
+\section{Why This Topic Matters in Practice}
+Before diving into graph search, it is important to recognize a practical reality: these are not just elegant blackboard algorithms. Parallel prefix sum and radix sort appear repeatedly in production systems. In large-scale data platforms such as Google BigQuery, prefix-style scans appear in query execution and orchestration pipelines. In GPU ecosystems, NVIDIA Thrust and related CUDA libraries rely heavily on scan/sort primitives. Similar building blocks also show up in distributed search engines like Elastic Search.  
+
+The broader message is simple: reasoning about these primitives algorithmically provides the foundation for reasoning about real-world systems performance.
+
+\section{Parallel Breadth-First Search (BFS)}
+
+\subsection{Why BFS Is Naturally Parallel}
+Among BFS and DFS, BFS is the easier algorithm to parallelize. At any given depth, all nodes in the current frontier are independent work items: each thread can explore the neighbors of different frontier nodes concurrently. This is why parallel BFS is often called ``embarrassingly parallel'' at the frontier level.
+
+\subsection{Core Parallel BFS with CAS}
+The key shared-state challenge is constructing the next frontier without duplicates. Multiple frontier nodes can point to the same neighbor, meaning two threads may try to insert that neighbor into the queue simultaneously. The standard fix is an atomic \texttt{CAS} (Compare-And-Swap) operation on the \texttt{visited} bit (or equivalent claim flag).
+
+\begin{ppprogram}{Parallel BFS using atomic CAS}{prog:par-bfs-cas}
+\begin{lstlisting}
+parallel_bfs(G, s):
+  frontier <- {s}
+  visited[s] <- 1
+  level <- 0
+
+  while frontier is not empty:
+    nextFrontier <- empty
+
+    parallel for each u in frontier:
+      for each v in Adj[u]:
+        if CAS(visited[v], 0, 1) succeeds:
+          parent[v] <- u        // optional: build BFS tree
+          insert v into nextFrontier
+
+    frontier <- nextFrontier
+    level <- level + 1
+\end{lstlisting}
+\end{ppprogram}
+
+\subsection{Load Imbalance and Work-Stealing Queues}
+Even with perfect CAS logic, load balance can be remarkably poor. One frontier node may have a degree of $2$, while another may have a degree in the thousands. A static assignment of nodes leaves some threads idle while others remain severely overloaded.
+
+A common remedy is dynamic scheduling via work-stealing queues: threads with light workloads steal tasks from busier threads. This idea, historically associated with parallel runtime systems like Cilk and Intel TBB, is exactly the kind of strategy that keeps parallel BFS throughput high when degree distributions are highly skewed.
+
+\subsection{Complexity Discussion}
+Sequential BFS takes $\Oh{V + E}$ time. Under ideal balance with $P$ processors, one expects approximately $\Oh{(V + E)/P}$ time. However, with irregular frontiers, it is much more accurate to analyze the bounds per depth:
+\[
+T_{\text{BFS}} \approx \sum_d \Oh{\frac{W_d}{P_d}},
+\]
+where $W_d$ is the total work at depth $d$ (typically the sum of the degrees of the frontier nodes) and $P_d$ is the effective parallelism available at that depth.
+
+\section{Why Parallel DFS Is Hard}
+
+\subsection{DFS-Tree Constraints vs. Parallel Freedom}
+The central difficulty with DFS is not graph reachability itself; it is preserving the strict DFS-tree structure. A DFS tree is a rooted spanning tree where the order of discovery strictly matters. The key structural property is:
+
+\begin{quote}
+A rooted spanning tree $T$ is a DFS tree if and only if every non-tree edge joins a vertex to one of its ancestors or descendants in $T$.
+\end{quote}
+
+This constraint couples local choices globally. If an additional deterministic policy is imposed (for example, always choosing the ``leftmost'' next vertex), parallelization becomes even harder because the search order is tightly constrained.
+
+\subsection{Naive Parallelization Fails DFS Semantics}
+Exploring all neighbors simultaneously yields a parallel traversal, but not necessarily a valid DFS tree. Such an algorithm may be highly efficient for reachability queries, yet it will fundamentally fail the stricter DFS-order semantics.
+
+\section{Parallel Search via the Bag Abstraction}
+
+\subsection{General Work-Pool Template}
+An important intermediate abstraction is a shared \emph{bag} of frontier nodes. Multiple processors repeatedly take a node, inspect its neighbors, atomically mark unvisited neighbors, assign parent pointers, and push the newly discovered nodes back into the bag.
+
+\begin{ppprogram}{Parallel Search with Bag Abstraction}{prog:bag-search}
+\begin{lstlisting}
+parallel_search_bag(G, s):
+  B <- {s}
+  visited[s] <- 1
+
+  while B is not empty:
+    take some u from B
+    for each v in Adj[u]:
+      if CAS(visited[v], 0, 1) succeeds:
+        parent[v] <- u
+        insert v into B
+\end{lstlisting}
+\end{ppprogram}
+
+\subsection{Stack vs. Queue Behavior}
+The underlying data structure implementing the bag actively shapes the search bias:
+\begin{itemize}
+\item Bag as a \textbf{stack}: The newest discovery is processed first, giving depth-biased behavior.
+\item Bag as a \textbf{queue}: Older discoveries are processed first, producing BFS-like layering.
+\item Bag as an \textbf{unordered pool}: No explicit depth/breadth bias; this is effectively parallel reachability.
+\end{itemize}
+This flexibility is exactly why this approach is called parallel \emph{search} (which is possibly depth-biased), rather than a guaranteed parallel DFS.
+
+\section{Divide-and-Conquer DFS Construction}
+
+\subsection{High-Level Strategy}
+To construct an actual DFS tree in parallel, a divide-and-conquer strategy involves four main phases:
+\begin{enumerate}
+\item Identify a path that acts as a \emph{spine} of the DFS tree.
+\item Find connected components hanging off that spine.
+\item Recurse in parallel: compute component-level DFS trees independently.
+\item Merge and repair: combine the forest into one global DFS tree and fix property violations if needed.
+\end{enumerate}
+
+\begin{ppprogram}{Divide-and-Conquer Parallel DFS (High-Level)}{prog:dc-par-dfs}
+\begin{lstlisting}
+DC_Parallel_DFS(G):
+  spine <- identify_spine(G)
+  components <- find_components_hanging_off(spine)
+
+  in parallel for each component C in components:
+    T_C <- DC_Parallel_DFS(C)
+
+  T <- merge(spine, {T_C})
+  if DFS_property_violated(T):
+    T <- fix_violations(T)
+  return T
+\end{lstlisting}
+\end{ppprogram}
+
+\subsection{Algorithmic Machinery for the DFS Spine}
+The first major challenge in the divide-and-conquer strategy is identifying the spine efficiently. Spine identification relies heavily on parallel spanning-tree computation (e.g., a parallel Kruskal pipeline). A critical subproblem within this pipeline is sorting the graph's edges by weight, which requires a robust parallel merge sort.
+
+\subsubsection{Parallel Merge Sort for Edge Ordering}
+Given $E$ edges and $p$ processors:
+\begin{itemize}
+\item Partition the edges into $p$ chunks of size roughly $E/p$.
+\item Each processor locally sorts its chunk.
+\item Perform a parallel merge reduction across the chunks.
+\end{itemize}
+This sorted edge stream is then consumed by parallel union-find steps during the Kruskal-style construction.
+
+\begin{ppprogram}{Parallel Merge Sort for Edge List}{prog:edge-par-merge-sort}
+\begin{lstlisting}
+parallel_merge_sort_edges(E, p):
+  partition edge array into p chunks
+
+  parallel for i = 1..p:
+    sequential_merge_sort(chunk[i])
+
+  for level l = 1..ceil(log2 p):
+    parallel merge disjoint sorted chunk pairs
+
+  return globally sorted edge array
+\end{lstlisting}
+\end{ppprogram}
+
+\subsubsection{Parallel Merge Subroutine}
+\begin{ppprogram}{\textsc{ParMerge}$(A, i_A, j_A, B, i_B, j_B, C, i_C)$}{prog:par-merge}
+\begin{lstlisting}
+ParMerge(A, iA, jA, B, iB, jB, C, iC):
+  m <- jA - iA + 1
+  n <- jB - iB + 1
+  if m < n:
+    swap(A, B), swap(iA, iB), swap(jA, jB), swap(m, n)
+  if m == 0:
+    return
+
+  midA <- floor((iA + jA) / 2)
+  midB <- BinarySearch(B, iB, jB, A[midA])
+  midC <- iC + (midA - iA) + (midB - iB)
+  C[midC] <- A[midA]
+
+  in parallel:
+    ParMerge(A, iA, midA - 1, B, iB, midB - 1, C, iC)
+    ParMerge(A, midA + 1, jA, B, midB, jB, C, midC + 1)
+\end{lstlisting}
+\end{ppprogram}
+
+\subsubsection{Complexity of Parallel Merge Sort}
+\begin{ppkey}
+\textbf{Parallel Merge Span.} The span of the \textsc{ParMerge} subroutine satisfies the recurrence:
+\[
+  T(n) \;=\; T\!\left(\frac{3n}{4}\right) + \Oh{\log n}.
+\]
+\end{ppkey}
+
+Solving this recurrence yields a total span for the merge step of $\Oh{\log^2 n}$. The overall complexity of the parallel merge sort can be summarized as follows:
+
+\begin{center}
+\renewcommand{\arraystretch}{1.35}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lll}
+\toprule
+\textbf{Metric} & \textbf{Bound} & \textbf{Remark} \\
+\midrule
+Total work $W$                 & $\Oh{E \log E}$                                 & Identical to sequential merge sort \\
+Span $D$ of parallel merge     & $\Oh{\log^2 E}$                                 & Derived from the span recurrence \\
+Phase 1 per-processor time     & $\Oh{\tfrac{E}{p}\log\tfrac{E}{p}}$             & Sequential sort on local chunk \\
+Phase 2 reduction depth        & $\Oh{\log p}$ levels                            & Binary-tree merge \\
+\midrule
+\textbf{Overall parallel time} & $\Oh{\tfrac{E}{p}\log\tfrac{E}{p} + \log^2 E}$ & Phase 1 dominates when $p \ll E$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{center}
+
+\section{Parallel Spanning Trees via Union-Find}
+
+\subsection{Union-Find Core and Pointer Jumping}
+After edge sorting, Kruskal-style processing repeatedly joins components. Parallel union-find supports this efficiently, and pointer jumping actively accelerates the \texttt{Find} operation by quickly flattening component trees.
+
+\subsection{Cross-Component Edge Identification}
+To avoid creating cycles, candidate edges must connect entirely different components. The required invariant is:
+\[
+\texttt{Find}(U) \neq \texttt{Find}(V).
+\]
+If the two roots differ, $(U,V)$ is a cross-component edge and can be safely considered for a union. If the roots are equal, adding that edge would create an intra-component cycle.
+
+\begin{ppprogram}{Parallel Filtering of Cross-Component Edges}{prog:cross-component-filter}
+\begin{lstlisting}
+parallel_filter_cross_component_edges(sorted_edges):
+  for each (u, v) in parallel batches:
+    ru <- Find(u)
+    rv <- Find(v)
+    if ru != rv:
+      mark (u, v) as eligible cross-component edge
+    else:
+      discard (u, v)
+\end{lstlisting}
+\end{ppprogram}
+
+\section{Takeaway}
+Parallel BFS is structurally friendly because frontier work is inherently independent; synchronization and load balancing are pure engineering issues, not semantic blockers. Parallel DFS is fundamentally harder because DFS-tree validity tightly constrains discovery order. The divide-and-conquer route (spine identification, hanging components, parallel recursion, merge/fix) is a highly principled way forward, heavily relying on efficient parallel sorting and parallel union-find as foundational enablers.
+
+\section{Exercises}
+\begin{ppexercises}
+\ppexercise{Sequential BFS is $\Oh{V+E}$. If frontier work were perfectly balanced over $P$ processors, what would the ideal parallel time be? Now refine the answer using per-depth work: write the sum over depths using $W_d$ and $P_d$, and explain when this differs significantly from $\Oh{(V+E)/P}$.}
+
+\ppexercise{The recurrence for the parallel merge span is given by:
+\[
+T(n) = T\!\left(\frac{3n}{4}\right) + \Oh{\log n}.
+\]
+Derive rigorously why the factor $\frac{3n}{4}$ appears, and then solve the recurrence to prove that:
+\[
+T(n) = \Oh{\log^2 n}.
+\]}
+\end{ppexercises}
