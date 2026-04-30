@@ -1,0 +1,431 @@
+\chapter{Parallel Algorithms: PRAM, Search, and Prefix Sums}
+\providecommand{\Oh}[1]{\mathcal{O}\!\left(#1\right)}
+
+\section{The PRAM Model}
+
+Real parallel systems are messy: memory hierarchies, cache coherence protocols,
+non-uniform latency. The PRAM (Parallel Random Access Machine) model strips all
+that away to give a clean theoretical framework where algorithm ideas can be
+analyzed without implementation noise.
+
+\begin{ppkey}
+A PRAM consists of arbitrarily many synchronous processors, each with a unique id
+and infinite local memory, all sharing a global memory where any location can be
+accessed in $O(1)$ time. Cost is measured as the time taken by the longest-running
+processor.
+\end{ppkey}
+
+The abstraction is deliberately unrealistic in places --- shared memory in $O(1)$
+does not happen in practice --- but that is fine. PRAM gives us clean asymptotic
+bounds and separates \emph{algorithmic} problems from \emph{engineering} ones.
+
+\subsection{Synchronization Models}
+
+The interesting axis in PRAM is what you are allowed to do with shared memory
+when multiple processors act simultaneously. Three main variants:
+
+\begin{itemize}
+  \item \textbf{EREW} (Exclusive Read, Exclusive Write): at most one processor may
+    read or write any given location per step. The most restrictive model.
+  \item \textbf{CREW} (Concurrent Read, Exclusive Write): many processors can read
+    a location simultaneously, but writes remain exclusive.
+  \item \textbf{CRCW} (Concurrent Read, Concurrent Write): both simultaneous reads
+    and writes are permitted.
+\end{itemize}
+
+\subsection{Concurrent Write Semantics}
+
+When multiple processors write the same location in the same step, you need a
+tie-breaking rule. Three standard ones:
+
+\begin{itemize}
+  \item \textbf{Priority CW}: the processor with the smallest index wins.
+  \item \textbf{Common CW}: the write succeeds only when every processor is writing
+    the same value.
+  \item \textbf{Arbitrary/Random CW}: one of the written values is selected
+    nondeterministically.
+\end{itemize}
+
+These are ordered by how much computation each step can accomplish:
+\[
+  \text{EREW} \;\le\; \text{CREW} \;\le\; \text{Common CRCW}
+  \;\le\; \text{Arbitrary CRCW} \;\le\; \text{Priority CRCW}.
+\]
+A stronger model can simulate any algorithm written for a weaker one.
+
+\section{Linear Search}
+
+Suppose you want to determine whether a value $x$ appears in an array $A[1 \ldots n]$.
+Sequentially this is $\Theta(n)$. How much does parallelism help?
+
+\subsection{Block Partition with $p$ Processors}
+
+Give each processor $n/p$ contiguous elements. Each processor scans its block and
+records a local hit. Combining the $p$ results is a tree reduction with
+\emph{or} as the operator:
+
+\[
+  T(n, p) \;=\; \Theta\!\left(\frac{n}{p} + \log_2 p\right).
+\]
+
+A faster variant uses a shared \texttt{found} flag. Any processor that finds $x$
+writes 1 to the flag and stops. Under CREW or CRCW this eliminates the
+$\log_2 p$ reduction term, giving $T(n,p) = \Theta(n/p)$.
+
+\subsection{One Processor Per Element}
+
+With $n$ processors the problem reduces to: does the $n$-element \texttt{hit} array
+contain any 1?
+
+\begin{ppprogram}{Parallel linear search, one processor per element}{prog:par-search}
+\begin{lstlisting}
+Processor P_i:
+  if A[i] == x:
+    hit[i] = 1
+  else:
+    hit[i] = 0
+\end{lstlisting}
+\end{ppprogram}
+
+Each processor writes only its own \texttt{hit[i]}, so no two processors touch the
+same location. An OR-reduction over \texttt{hit} then takes $\Oh{\log_2 n}$ phases.
+Total time: $T(n) = \Theta(\log_2 n)$, and the algorithm is EREW-safe throughout.
+
+\section{Parallel Addition}
+
+\subsection{Tree-Based Reduction}
+
+Assume $n$ is a power of $2$ and throw one processor at each element. Run $\log_2 n$
+rounds, doubling the stride each time:
+
+\begin{ppprogram}{Parallel tree-based sum reduction}{prog:par-sum}
+\begin{lstlisting}
+for d = 0 to log2(n) - 1:
+  in parallel for i = 1 to n / 2^(d+1):
+    A[2^(d+1)*i - 2^d] = A[2^(d+1)*i - 2^d] + A[2^(d+1)*i]
+\end{lstlisting}
+\end{ppprogram}
+
+Time analysis: in round $i$ the algorithm performs $n / 2^{i+1}$ additions, so:
+\[
+  W(n) \;=\; \frac{n}{2} + \frac{n}{4} + \cdots + 1 \;=\; n - 1 \;\in\; \Theta(n).
+\]
+Total time is $T(n) = \Theta(\log_2 n)$, and the cost (time $\times$ processors)
+is $C_p = \Theta(n \log_2 n)$.
+
+\begin{pppitfall}
+Accumulating into a single shared counter forces writes to be serialized under
+EREW or CREW. The result is $T_p = \Theta(n)$ --- no speedup at all. Always use
+tree reduction rather than a shared accumulator.
+\end{pppitfall}
+
+In each round, no two active processors read or write the same array location,
+so the algorithm works under all three synchronization models.
+
+\subsection{Cost-Optimal Version with $p < n$}
+
+With $p$ processors, chunk the array into $p$ blocks of size $n/p$. Each processor
+locally sums its block, then a $\log_2 p$-depth tree reduction combines the $p$
+partial results:
+
+\[
+  T(n, p) \;=\; \Theta\!\left(\frac{n}{p} + \log_2 p\right), \qquad
+  C_p \;=\; \Theta\!\left(n + p \log_2 p\right).
+\]
+
+Cost optimality requires $C_p = \Oh{T_{\text{seq}}} = \Oh{n}$, which means
+$p \log_2 p = \Oh{n}$. This gives an upper bound on how many processors are
+worth using. Speedup and efficiency follow directly:
+\[
+  S_p \;=\; \frac{n}{\dfrac{n}{p} + \log_2 p}
+         \;=\; \frac{p}{1 + \dfrac{p \log_2 p}{n}}, \qquad
+  E_p \;=\; \frac{S_p}{p} \;=\; \frac{1}{1 + \dfrac{p \log_2 p}{n}}.
+\]
+
+\section{Prefix Sum (Scan)}
+
+Given $A[1 \ldots n]$, the \emph{inclusive prefix sum} asks for an array $P$ where:
+\[
+  P[i] \;=\; \sum_{j=1}^{i} A[j].
+\]
+The \emph{exclusive} variant shifts this by one:
+\[
+  P[i] \;=\; \sum_{j=1}^{i-1} A[j], \qquad P[1] = 0.
+\]
+Sequentially, the recurrence $P[i] = P[i-1] + A[i]$ sweeps the array in $\Theta(n)$.
+
+\subsection{Hillis--Steele Algorithm (1986)}
+
+The simplest parallel approach runs $\log_2 n$ steps. At step $d$, each processor
+$i$ adds $A[i - 2^{d-1}]$ (if it exists) to its current value. After step
+$d=1$, positions hold pairwise sums; after step $d=2$, running sums of length~4;
+and so on. After $\log_2 n$ steps every position holds its correct inclusive
+prefix sum. Figure~\ref{fig:hillis-steele} traces this on $A=[3,1,4,1,5,9,2,6]$.
+
+\begin{ppnote}
+Correctness is proved by induction on $d$: after step $d$, position $i$ holds
+$\sum_{j=\max(1,\,i-2^d+1)}^{i} A[j]$, so the summation window doubles each
+round until it covers all of $A[1\ldots i]$.
+\end{ppnote}
+
+The catch is work-inefficiency. In each of the $\log_2 n$ steps, $n$ processors
+are active, giving:
+\[
+  W(n) = \Oh{n \log_2 n}, \qquad
+  S_n = \Theta\!\left(\frac{n}{\log_2 n}\right), \qquad
+  E_n = \Theta\!\left(\frac{1}{\log_2 n}\right).
+\]
+Efficiency degrades with $n$. You pay for the simplicity.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  box/.style={
+    draw, rectangle, minimum width=1.0cm, minimum height=0.7cm,
+    font=\small, inner sep=2pt
+  },
+  active/.style={box, fill=green!20},
+  unchanged/.style={box, fill=gray!10},
+  arr/.style={->, shorten >=1pt, shorten <=1pt},
+  xscale=1.15, yscale=1.1
+]
+
+\foreach \label/\y in {Input/0, {$d{=}1$\;(+1)}/1, {$d{=}2$\;(+2)}/2, {$d{=}3$\;(+4)}/3} {
+  \node[anchor=east, font=\small] at (-0.3, -\y*1.2) {\label};
+}
+
+\foreach \v/\i in {3/0,1/1,4/2,1/3,5/4,9/5,2/6,6/7} {
+  \node[unchanged] (r0c\i) at (\i*1.15, 0) {\v};
+}
+
+\foreach \v/\i/\s in {3/0/u, 4/1/a, 5/2/a, 5/3/a, 6/4/a, 14/5/a, 11/6/a, 8/7/a} {
+  \ifx\s u
+    \node[unchanged] (r1c\i) at (\i*1.15, -1.2) {\v};
+  \else
+    \node[active] (r1c\i) at (\i*1.15, -1.2) {\v};
+  \fi
+}
+
+\foreach \v/\i/\s in {3/0/u, 4/1/u, 8/2/a, 9/3/a, 11/4/a, 19/5/a, 17/6/a, 22/7/a} {
+  \ifx\s u
+    \node[unchanged] (r2c\i) at (\i*1.15, -2.4) {\v};
+  \else
+    \node[active] (r2c\i) at (\i*1.15, -2.4) {\v};
+  \fi
+}
+
+\foreach \v/\i/\s in {3/0/u, 4/1/u, 8/2/u, 9/3/u, 14/4/a, 23/5/a, 25/6/a, 31/7/a} {
+  \ifx\s u
+    \node[unchanged] (r3c\i) at (\i*1.15, -3.6) {\v};
+  \else
+    \node[active] (r3c\i) at (\i*1.15, -3.6) {\v};
+  \fi
+}
+
+\foreach \src/\dst in {0/1, 1/2, 2/3, 3/4, 4/5, 5/6, 6/7} {
+  \draw[arr, green!60!black]
+    (r0c\src.south) to[out=-70,in=110] (r1c\dst.north);
+}
+\foreach \src/\dst in {0/2, 1/3, 2/4, 3/5, 4/6, 5/7} {
+  \draw[arr, blue!60]
+    (r1c\src.south) to[out=-60,in=120] (r2c\dst.north);
+}
+\foreach \src/\dst in {0/4, 1/5, 2/6, 3/7} {
+  \draw[arr, red!70]
+    (r2c\src.south) to[out=-50,in=130] (r3c\dst.north);
+}
+
+\foreach \i in {0,...,7} {
+  \node[font=\scriptsize, gray] at (\i*1.15, 0.6) {[\i]};
+}
+
+\end{tikzpicture}
+\caption{Hillis--Steele prefix sum on $A = [3,1,4,1,5,9,2,6]$. At step $d$,
+each processor $i$ adds the value at position $i - 2^{d-1}$ (if it exists) to
+its current value. Highlighted cells change in that step; gray cells are
+unchanged. After $\log_2 8 = 3$ steps every position holds its correct
+inclusive prefix sum.}
+\label{fig:hillis-steele}
+\end{figure}
+
+\subsection{Blelloch Algorithm (1990)}
+
+Blelloch's algorithm restores work-efficiency by splitting the computation into
+two phases, shown in Figure~\ref{fig:blelloch}.
+
+\subsubsection{Phase 1: Up-Sweep (Reduction)}
+
+Build a binary reduction tree over the array bottom-up. At each level, pairs of
+nodes are added together and the result is stored at the parent:
+
+\begin{ppprogram}{Blelloch up-sweep phase}{prog:blelloch-up}
+\begin{lstlisting}
+for d = 1 to log2(n):
+  stride = 2^d
+  in parallel for i = stride to n step stride:
+    A[i] = A[i - stride/2] + A[i]
+\end{lstlisting}
+\end{ppprogram}
+
+After this phase, the root holds the total sum of the array, and every internal
+node holds the sum of the leaves beneath it. Work: $\Theta(n)$. Time: $\Theta(\log_2 n)$.
+
+\subsubsection{Phase 2: Down-Sweep (Distribution)}
+
+Push partial sums back down the tree. Two rules are applied at every internal node,
+top to bottom:
+
+\begin{itemize}
+  \item \textbf{Left child} gets the parent's accumulated prefix minus the right
+    child's subtree total. (Equivalently: left child inherits the parent value,
+    right child gets the parent value, then left child is overwritten to be
+    parent~$-$~right\_child\_original.)
+  \item \textbf{Right child} inherits the parent's accumulated prefix directly.
+\end{itemize}
+
+\begin{ppkey}
+A cleaner statement of the two rules for the inclusive scan down-sweep:
+\textbf{left child} $\leftarrow$ parent $-$ right\_child (original value);
+\textbf{right child} $\leftarrow$ parent.
+Apply left-child update first.
+\end{ppkey}
+
+After applying these rules recursively to every level, each array position holds
+its correct inclusive prefix sum.
+
+\begin{ppnote}
+The exclusive scan variant is slightly more involved. Instead of propagating the
+full sum from the root, you initialize the root to the additive identity $0$ and
+let it percolate downward. This means the leftmost leaf always ends up with $0$,
+which is exactly the correct exclusive prefix for position $1$. We will cover
+this with a worked example in the next lecture.
+\end{ppnote}
+
+\subsubsection{Complexity Summary}
+
+Both phases run in $\Theta(\log_2 n)$ time with $\Theta(n)$ total work, matching
+the sequential lower bound on work. The Blelloch algorithm is work-optimal in a
+way that Hillis--Steele is not.
+
+\begin{center}
+\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{lll}
+\toprule
+\textbf{Algorithm} & \textbf{Time} & \textbf{Work} \\
+\midrule
+Sequential         & $\Theta(n)$           & $\Theta(n)$ \\
+Hillis--Steele     & $\Theta(\log_2 n)$    & $\Theta(n \log_2 n)$ \\
+Blelloch           & $\Theta(\log_2 n)$    & $\Theta(n)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{figure}[ht]
+\centering
+
+\begin{tikzpicture}[
+  nd/.style={draw, circle, inner sep=2pt, font=\scriptsize, minimum size=0.85cm},
+  leaf/.style={draw, rectangle, inner sep=2pt, font=\scriptsize,
+               minimum width=0.85cm, minimum height=0.6cm, fill=gray!10},
+]
+
+\node[font=\small\bfseries] at (3.675, 4.2) {Phase 1: Up-sweep};
+
+\foreach \lbl/\i in {$a_1$/0,$a_2$/1,$a_3$/2,$a_4$/3,$a_5$/4,$a_6$/5,$a_7$/6,$a_8$/7}{%
+  \node[leaf] (L\i) at (\i*1.05, 0) {\lbl};%
+}
+
+\foreach \lbl/\x/\la/\lb in {
+  {$a_1{+}a_2$}/0.525/0/1,
+  {$a_3{+}a_4$}/2.625/2/3,
+  {$a_5{+}a_6$}/4.725/4/5,
+  {$a_7{+}a_8$}/6.825/6/7}{%
+  \node[nd, fill=green!15] (N2\la) at (\x, 1.2) {\lbl};
+  \draw[->] (L\la.north) -- (N2\la.south);
+  \draw[->] (L\lb.north) -- (N2\la.south);%
+}
+
+\foreach \lbl/\x/\la/\lb in {
+  {$a_1{\cdots}a_4$}/1.575/0/2,
+  {$a_5{\cdots}a_8$}/5.775/4/6}{%
+  \node[nd, fill=blue!15] (N1\la) at (\x, 2.4) {\lbl};
+  \draw[->] (N2\la.north) -- (N1\la.south);
+  \draw[->] (N2\lb.north) -- (N1\la.south);%
+}
+
+\node[nd, fill=orange!25] (ROOT) at (3.675, 3.6) {$a_1{\cdots}a_8$};
+\draw[->] (N10.north) -- (ROOT.south);
+\draw[->] (N14.north) -- (ROOT.south);
+
+\end{tikzpicture}
+
+\vspace{0.8cm}
+
+\begin{tikzpicture}[
+  nd/.style={draw, circle, inner sep=1pt, font=\scriptsize, minimum size=0.95cm},
+  leaf/.style={draw, rectangle, inner sep=2pt, font=\scriptsize,
+               minimum width=0.85cm, minimum height=0.6cm},
+]
+
+\node[font=\small\bfseries] at (4.0, 4.2) {Phase 2: Down-sweep \small(on $A=[3,1,4,1,5,9,2,6]$)};
+
+\foreach \v/\i in {3/0,4/1,8/2,9/3,14/4,23/5,25/6,31/7}{%
+  \node[leaf, fill=green!20] (L\i) at (\i*1.05, 0) {\v};%
+}
+
+\foreach \v/\x/\la in {4/0.525/0,9/2.625/2,23/4.725/4,31/6.825/6}{%
+  \node[nd, fill=green!15] (N2\la) at (\x, 1.2) {\v};
+  \draw[->, dashed, gray!70] (N2\la.south) -- (L\la.north);
+  \pgfmathtruncatemacro{\lb}{\la+1}
+  \draw[->, dashed, gray!70] (N2\la.south) -- (L\lb.north);%
+}
+
+\foreach \v/\x/\la/\lb in {9/1.575/0/2,31/5.775/4/6}{%
+  \node[nd, fill=blue!15] (N1\la) at (\x, 2.4) {\v};
+  \draw[->, dashed, gray!70] (N1\la.south) -- (N2\la.north);
+  \draw[->, dashed, gray!70] (N1\la.south) -- (N2\lb.north);%
+}
+
+\node[nd, fill=orange!25] (ROOT) at (3.675, 3.6) {31};
+\draw[->, dashed, gray!70] (ROOT.south) -- (N10.north);
+\draw[->, dashed, gray!70] (ROOT.south) -- (N14.north);
+
+\node[font=\scriptsize, align=left, anchor=west] at (8.0, 1.8) {
+  \textbf{Rules at each node:}\\[2pt]
+  left $\leftarrow$ parent $-$ right\\
+  right $\leftarrow$ parent\\[4pt]
+  (left updated first)
+};
+
+\end{tikzpicture}
+
+\caption{Blelloch two-phase prefix sum. \textbf{Phase 1} (up-sweep) builds a
+reduction tree bottom-up; each internal node stores the sum of its subtree.
+\textbf{Phase 2} (down-sweep) propagates partial sums top-down using the two
+rules shown. Leaf values after the down-sweep are the correct inclusive prefix
+sums of $A = [3,1,4,1,5,9,2,6]$. Both phases take $\Theta(\log_2 n)$ time and
+$\Theta(n)$ work total.}
+\label{fig:blelloch}
+\end{figure}
+
+\section{Exercises}
+\begin{ppexercises}
+
+\ppexercise{Show that the block-partition linear search achieves $T(n,p) =
+\Theta(n/p + \log_2 p)$ when no shared flag is available. How does this change
+under CRCW with a shared \texttt{found} flag, and why?}
+
+\ppexercise{Prove that the tree-based parallel sum is work-optimal. Then
+determine the tightest constraint on $p$ (as a function of $n$) for the
+cost-optimal chunked version to remain cost-optimal.}
+
+\ppexercise{Trace the Hillis--Steele prefix-sum algorithm on the array
+$A = [3, 1, 4, 1, 5, 9, 2, 6]$ for each step $d = 1, 2, 3$, and verify the
+final values.}
+
+\ppexercise{Apply the Blelloch down-sweep rules to the up-swept tree for
+$A = [a_1, a_2, a_3, a_4, a_5, a_6, a_7, a_8]$ and verify that each leaf
+receives its correct inclusive prefix sum. Which update (left or right) must
+happen first, and why?}
+
+\end{ppexercises}
