@@ -1,28 +1,26 @@
 % main.tex
 \documentclass{ppbook}
 
-% Optional: bibliography
 \usepackage[numbers]{natbib}
+\usepackage{hyperref}
+\usepackage{placeins}
 
 \begin{document}
 
 \frontmatter
 \input{frontmatter/titlepage}
 \input{frontmatter/copyright}
+\clearpage
 \tableofcontents
-\input{frontmatter/preface}
+\clearpage
 \input{frontmatter/notation}
 
 \mainmatter
-\input{chapters/ch01}
-\input{chapters/ch02}
+\input{chapters/ch03}
 
 \backmatter
 \bibliographystyle{plainnat}
 \bibliography{backmatter/bibliography}
-
-\appendix
-\input{backmatter/appendix-a}
 
 \printindex
 
