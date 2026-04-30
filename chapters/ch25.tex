@@ -1,0 +1,704 @@
+\chapter{Parallel Graph Algorithms}
+
+\section{Parallel Graph Algorithms}
+
+\subsection{Introduction}
+
+This lecture introduces the design and analysis of parallel graph algorithms, focusing on Breadth-First Search (BFS), Depth-First Search (DFS), and parallel Kruskal’s algorithm. It explains why BFS is naturally parallelizable due to its level-synchronous structure, while DFS presents inherent challenges due to sequential dependencies.
+
+The lecture develops an understanding of workload distribution across levels, highlighting the role of graph structure—particularly graph diameter—in determining parallel efficiency. It also introduces synchronization challenges such as concurrent updates to shared data structures and explains how atomic primitives like Compare-And-Swap (CAS) ensure correctness.
+
+Students will learn alternative strategies for parallelizing DFS, including work-pool approaches and divide-and-conquer techniques. Finally, the lecture explains how classical algorithms such as Kruskal’s Minimum Spanning Tree can be parallelized using techniques like parallel sorting, Borůvka rounds, and parallel union-find.
+
+\subsection{Motivation: Parallelism in Graph Algorithms}
+
+Graph algorithms are widely used in large-scale systems such as social networks, search engines, and scientific computing. These applications often involve massive graphs that cannot be processed efficiently using sequential algorithms.
+
+Unlike regular computations such as matrix multiplication, graph algorithms operate on irregular data structures. The number of neighbors per vertex varies widely, and the structure of the graph determines the amount of parallelism available. This makes designing efficient parallel graph algorithms both challenging and essential.
+
+\subsection{Parallel Breadth-First Search}
+
+\subsubsection{Parallelism in BFS}
+
+Breadth-First Search explores a graph level by level. At each iteration, it processes a set of
+vertices called the frontier. Since all vertices in the frontier are independent, their neighbors
+can be explored concurrently. This makes BFS naturally suitable for parallel execution.
+
+The key source of parallelism in BFS lies in the absence of dependencies among vertices within the same frontier. Each vertex in the current level contributes independently to the construction of the next level. Consequently, the work of exploring adjacency lists can be distributed across multiple processors, allowing simultaneous expansion of multiple vertices.
+
+However, while the exploration itself is independent, concurrency introduces subtle correctness challenges. In particular, it is possible for multiple threads to encounter the same unvisited neighbor through different parent vertices. Without coordination, this can lead to duplicate insertions into the next frontier or inconsistent updates to auxiliary data structures such as distance labels.
+
+To address this issue, parallel BFS implementations rely on atomic synchronization primitives. A commonly used mechanism is the Compare-And-Swap (CAS) operation, which ensures that only one thread successfully marks a vertex as visited. When a thread attempts to discover a neighbor, it performs an atomic check-and-update; if the vertex has not been visited, the thread marks it and adds it to the next frontier. If another thread has already performed this update, the operation fails, and the duplicate work is avoided.
+
+Thus, while BFS exposes a high degree of parallelism due to its level-synchronous structure, careful use of atomic operations is essential to ensure correctness in the presence of concurrent discoveries.
+
+\subsubsection{Parallel BFS Algorithm}
+
+\begin{lstlisting}[language=C, caption={Parallel BFS using CAS}]
+frontier = {source}
+visited[source] = true
+distance[source] = 0
+level = 0
+
+while frontier is not empty:
+    next_frontier = {}          // shared
+
+    parallel for each node u in frontier:
+        parallel for each neighbor v of u:
+            if CAS(&visited[v], false, true):
+                distance[v] = level + 1
+                next_frontier.insert(v)
+
+    frontier = next_frontier
+    level++
+\end{lstlisting}
+
+\subsubsection{Example: Level-by-Level BFS Expansion}
+
+Consider the following graph with source vertex $A$:
+
+\begin{itemize}
+    \item $A$ is connected to $B$ and $C$
+    \item $B$ is connected to $D$ and $E$
+    \item $C$ is connected to $E$ and $F$
+\end{itemize}
+
+\paragraph{Level-wise Exploration}
+
+\begin{itemize}
+    \item Level 0: $\{A\}$
+    \item Level 1: $\{B, C\}$
+    \item Level 2: $\{D, E, F\}$
+\end{itemize}
+
+At Level 1, vertices $B$ and $C$ form the frontier and can be processed in parallel. One processor explores the neighbors of $B$, while another explores the neighbors of $C$.
+
+A key concurrency issue arises when both $B$ and $C$ attempt to visit vertex $E$. Without synchronization, $E$ could be inserted multiple times into the next frontier. Using an atomic Compare-And-Swap (CAS) operation ensures that only one thread successfully marks $E$ as visited and inserts it into the frontier.
+
+This example illustrates how BFS naturally exposes parallelism at each level while requiring careful synchronization to maintain correctness.
+
+\subsubsection{Correctness and Atomic Operations}
+
+In parallel BFS, multiple threads may attempt to visit the same vertex simultaneously. To avoid race conditions, the algorithm uses the Compare-And-Swap (CAS) operation. This ensures that only one thread successfully marks a vertex as visited and inserts it into the frontier.
+
+\subsubsection{Complexity Analysis}
+
+In the ideal case(when workload is perfectly balanced across processor):
+
+\[
+T_p = O\left(\frac{V + E}{p}\right)
+\]
+
+However, actual performance depends on level-wise work:
+
+\[
+W_d = \sum_{u \in d} \deg(u)
+\]
+
+\[
+T_p = \sum_d O\left(\frac{W_d}{p}\right) + O(\text{sync cost})
+\]
+
+\subsubsection{Challenges}
+
+Parallel BFS faces several key challenges:
+
+\begin{itemize}
+
+\item \textbf{Shared Frontier and Synchronization:}  
+The next frontier is a shared data structure updated by multiple threads, requiring synchronization or lock-free mechanisms to avoid race conditions.
+
+\item \textbf{Load Imbalance Due to Varying Node Degrees:}  
+Vertices may have widely different numbers of neighbors, leading to uneven workload distribution across threads.
+
+\item \textbf{Synchronization Overhead Across Levels:}  
+Each BFS level requires a global synchronization step, which can add overhead and limit scalability.
+
+\item \textbf{Impact of Graph Diameter on Performance:}  
+Small-diameter graphs enable larger frontiers and better parallelism, while large-diameter graphs reduce available parallel work.
+
+\item \textbf{Dynamic Scheduling and Work Distribution:}  
+Techniques such as work-stealing help balance load by redistributing work among processors at runtime.
+
+\end{itemize}
+
+\subsection{Parallel Depth-First Search}
+
+\subsubsection{Challenges in DFS Parallelization}
+
+Depth-First Search (DFS) is inherently difficult to parallelize due to its sequential nature. Unlike BFS, which explores nodes level by level, DFS follows a single path deeply before backtracking. This creates long chains of dependencies, where the exploration of one node depends on the completion of the previous one.
+
+Another major challenge is the construction of a valid DFS tree. The structure of the DFS tree depends on the exact order in which nodes are visited. Enforcing a specific traversal order, such as visiting the smallest neighbor first, introduces strict constraints that significantly limit opportunities for parallel execution.
+
+As a result, extracting parallelism from DFS requires relaxing some of these constraints or redesigning the algorithm.
+
+\subsubsection{Example: Why DFS Is Difficult to Parallelize}
+
+Consider the graph with edges:
+\[
+A\text{-}B,\quad A\text{-}C,\quad B\text{-}D,\quad B\text{-}E
+\]
+
+\paragraph{Sequential DFS}
+
+Starting from vertex $A$ and visiting neighbors in alphabetical order, a valid DFS traversal is:
+\[
+A \rightarrow B \rightarrow D \rightarrow E \rightarrow C
+\]
+
+In this traversal, the algorithm fully explores the subtree rooted at $B$ before visiting $C$. This strict ordering is a defining property of DFS.
+
+\paragraph{Attempted Parallel Execution}
+
+Suppose two processors are used. After visiting $A$, one processor begins exploring $B$, while another simultaneously explores $C$.
+
+This may result in a traversal such as:
+\[
+A \rightarrow (B \parallel C) \rightarrow D \rightarrow E
+\]
+
+Here, vertex $C$ is visited before the subtree of $B$ is fully explored. This violates the depth-first property, where exploration must proceed deeply along one path before switching to another.
+
+\paragraph{Key Insight}
+
+This example demonstrates that parallel exploration of multiple neighbors breaks the sequential dependency structure of DFS. As a result, naive parallelization does not preserve DFS ordering, highlighting the fundamental challenge in parallelizing DFS.
+
+\subsubsection{Naive Parallel DFS}
+
+A straightforward attempt to parallelize DFS is to explore all neighbors of a node simultaneously. However, this approach fundamentally alters the traversal pattern. Instead of following a depth-first order, the algorithm begins to resemble a general parallel graph traversal.
+
+Consequently, the resulting tree no longer satisfies the properties of a DFS tree. This highlights the difficulty of preserving DFS semantics while introducing parallelism.
+
+\paragraph{Algorithm (Naive Parallel DFS)}
+\begin{itemize}
+    \item Start from a source vertex and mark it as visited.
+    \item For the current vertex $u$, identify all its neighbors.
+    \item Spawn parallel tasks to explore each neighbor $v$ of $u$ simultaneously.
+    \item For each neighbor $v$:
+    \begin{itemize}
+        \item If $v$ is unvisited, mark it as visited.
+        \item Recursively explore $v$ in parallel.
+    \end{itemize}
+    \item Continue this process until all reachable vertices are visited.
+\end{itemize}
+
+\subsubsection{Work-Pool Based Parallel DFS}
+
+A practical approach to parallelizing DFS is to use a shared work pool, often implemented as a stack or a bag of vertices. This method performs a depth-biased search while allowing multiple processors to participate.
+
+\paragraph{Algorithm (Work-Pool Parallel DFS)}
+\begin{itemize}
+    \item A global pool of frontier vertices is maintained.
+    \item Multiple processors repeatedly extract a vertex from the pool.
+    \item Each processor explores the adjacency list of the selected vertex.
+    \item For every unvisited neighbor, an attempt is made to mark it as visited.
+    \item If successful, the neighbor is assigned a parent and inserted into the pool.
+\end{itemize}
+
+This approach allows concurrent exploration of different parts of the graph. However, it does not guarantee that the resulting traversal strictly follows DFS ordering. Despite this limitation, it is often effective in practice and provides a good balance between parallelism and correctness.
+
+\subsubsection{Divide-and-Conquer DFS}
+
+A more structured approach to parallel DFS is based on divide-and-conquer principles. The idea is to decompose the graph into smaller subproblems that can be solved independently.
+
+\paragraph{High level steps (Divide and Conquer DFS):}
+\begin{itemize}
+    \item First, identify a path in the graph that serves as the \textit{spine} of the DFS tree.
+    \item Next, determine the connected components that are attached to this spine.
+    \item Each component is associated with a specific attachment point on the spine.
+    \item DFS trees for these components are then computed recursively in parallel.
+    \item Finally, the resulting trees are merged to form a global DFS tree.
+\end{itemize}
+
+This approach enables parallelism by isolating independent subgraphs. However, it introduces additional complexity in identifying the spine and correctly merging the results.
+
+\subsubsection{Spanning Tree Construction via Parallel Kruskal}
+
+An important step in the divide-and-conquer approach is the computation of a spanning tree, which helps in identifying the DFS structure. This can be achieved using a parallel version of Kruskal’s algorithm.
+
+In this step, edges are processed in parallel to construct a spanning tree, which is then used as a backbone for further DFS decomposition. Efficient parallel techniques such as edge sorting, component contraction, and union-find are used to build this structure.
+
+
+\subsection{Parallel Kruskal’s Algorithm}
+
+Kruskal’s algorithm constructs a Minimum Spanning Tree (MST) by repeatedly selecting the minimum-weight edge that connects two different components. In the parallel setting, the algorithm is redesigned to exploit concurrency in sorting, edge selection, and component merging.
+
+\subsubsection{Parallel Edge Sorting}
+
+The first step is to sort all edges in non-decreasing order of weight. This can be efficiently parallelized using parallel merge sort.
+
+\begin{itemize}
+    \item The edge list is divided into $p$ chunks.
+    \item Each processor sorts its local chunk independently in:
+    \[
+    O\left(\frac{E}{p} \log \frac{E}{p}\right)
+    \]
+    \item A parallel merge reduction combines the sorted chunks in:
+    \[
+    O(\log p)
+    \]
+\end{itemize}
+
+\paragraph{Example}
+\begin{itemize}
+    \item Input: $[38, 27, 43, 3, 9, 82, 10, 19]$
+    \item Processor 1: $[38, 27, 43, 3] \rightarrow [3, 27, 38, 43]$
+    \item Processor 2: $[9, 82, 10, 19] \rightarrow [9, 10, 19, 82]$
+\end{itemize}
+
+\subsubsection{Parallel Merge Strategy}
+
+The sorted subarrays are merged using a divide-and-conquer parallel merge:
+
+\begin{itemize}
+    \item Select the median element from the larger array (say $A[\text{mid}]$).
+    \item Perform binary search in the other array $B$ to find its correct position $k$.
+    \item Partition both arrays into left and right segments:
+    \begin{itemize}
+        \item Left: $A[0..\text{mid}-1]$ and $B[0..k-1]$
+        \item Right: $A[\text{mid}+1..]$ and $B[k..]$
+    \end{itemize}
+    \item Recursively merge the segments in parallel:
+    \begin{itemize}
+        \item One processor handles left partitions
+        \item Another processor handles right partitions
+    \end{itemize}
+\end{itemize}
+
+\subsubsection{Borůvka-Style Component Growth}
+
+After sorting, the algorithm proceeds in rounds inspired by Borůvka’s algorithm:
+
+\begin{itemize}
+    \item Each connected component selects its minimum-weight outgoing edge.
+    \item These edges are added to the MST simultaneously.
+    \item Since two components may select the same edge, duplicates must be handled.
+\end{itemize}
+
+\subsubsection{Example: Borůvka Rounds and Component Contraction}
+
+To illustrate the parallel Kruskal approach, consider a graph with vertices 
+$\{A, B, C, D, E, F\}$ and weighted edges as shown in the figure.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\linewidth]{Graph.png}
+    \caption{Example graph for Borůvka rounds}
+\end{figure}
+
+\paragraph{Step 1: Minimum Outgoing Edge per Component}
+
+Initially, each vertex is treated as an independent component. In parallel, each component selects its minimum-weight outgoing edge:
+
+\begin{itemize}
+    \item Component $A$: selects $(A,C)$ with weight $2$
+    \item Component $B$: selects $(B,E)$ with weight $3$
+    \item Component $C$: selects $(A,C)$ with weight $2$
+    \item Component $D$: selects $(B,D)$ with weight $6$
+    \item Component $E$: selects $(B,E)$ with weight $3$
+    \item Component $F$: selects $(D,F)$ with weight $7$
+\end{itemize}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\linewidth]{BoruvkaRound.png}
+    \caption{Minimum edge selection}
+\end{figure}
+
+\paragraph{Step 2: Deduplication of Edges}
+
+Some edges are selected by more than one component:
+\begin{itemize}
+    \item $(A,C)$ is selected by both $A$ and $C$
+    \item $(B,E)$ is selected by both $B$ and $E$
+\end{itemize}
+
+These duplicates are removed, resulting in the set of unique edges:
+\[
+(A,C), \quad (B,E), \quad (B,D), \quad (D,F)
+\]
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\linewidth]{Deduplication.png}
+    \caption{Edges after deduplication}
+\end{figure}
+
+\paragraph{Step 3: Component Contraction}
+
+Using these edges, components are merged in parallel:
+\begin{itemize}
+    \item $(A,C)$ merges $A$ and $C$
+    \item $(B,E)$ merges $B$ and $E$
+    \item $(B,D)$ further connects $D$ to the $(B,E)$ component
+    \item $(D,F)$ connects $F$ to the same component
+\end{itemize}
+
+After contraction, we obtain two super-components:
+\begin{itemize}
+    \item $\{A, C\}$
+    \item $\{B, D, E, F\}$
+\end{itemize}
+
+\paragraph{Step 4: Iteration}
+
+The process repeats on the contracted graph:
+\begin{itemize}
+    \item Each super-component again selects its minimum outgoing edge
+    \item Edges are deduplicated
+    \item Components are merged further
+\end{itemize}
+
+\paragraph{Key Insight}
+
+This process allows multiple components to grow simultaneously, enabling high parallelism. Each round reduces the number of components significantly, leading to efficient convergence toward the Minimum Spanning Tree.
+
+\subsubsection{Edge Deduplication}
+
+\begin{itemize}
+    \item Duplicate edges (selected by multiple components) are removed.
+    \item This can be done efficiently using parallel prefix scan techniques.
+\end{itemize}
+
+\subsubsection{Parallel Union-Find with Pointer Jumping}
+
+The selected de-duplicated edges are used to merge components:
+
+\begin{itemize}
+    \item Each processor handles one edge $(u, v)$.
+    \item A parallel Union-Find structure is used to determine connectivity.
+    \item Pointer jumping is applied to accelerate the find operation:
+    \[
+    parent[x] = parent[parent[x]]
+    \]
+    \item This reduces tree height and speeds up convergence.
+\end{itemize}
+
+\paragraph{Example}
+Consider the four deduplicated edges from the previous example: 
+$(A,C), (B,E), (B,D), (D,F)$.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\linewidth]{UnionFind.png}
+    \caption{Parallel Union-Find after one round of unions with path compression}
+\end{figure}
+
+\begin{itemize}
+    \item Each processor independently processes one edge and performs \texttt{Union(u, v)}.
+    
+    \item After the first round, two connected components are formed:
+    \[
+    \{A, C\} \quad \text{and} \quad \{B, D, E, F\}.
+    \]
+    
+    \item In the right component, \(B\) becomes the representative (root) of the set.
+    
+    \item Pointer jumping (path compression) is applied during the union operations:
+    \begin{itemize}
+        \item For example, in the edge $(D, F)$, node \(F\) initially connects through \(D\),
+        but after path compression, it directly points to the root \(B\).
+    \end{itemize}
+    
+    \item This reduces the height of the tree and ensures that future \texttt{Find} operations
+    are faster.
+    
+    \item Overall, the union-find structure efficiently merges components into
+    super-vertices while maintaining near-constant amortized time per operation.
+\end{itemize}
+
+\subsubsection{Final Edge Selection}
+
+After merging components:
+
+\begin{itemize}
+    \item Each processor examines an edge to determine whether it connects two different components.
+    \item This check can be done in $O(1)$ using Union-Find.
+    \item Among valid edges, a parallel minimum reduction is used to select the next edge(s).
+\end{itemize}
+
+
+\noindent Parallel Kruskal’s algorithm combines multiple parallel techniques:
+
+\begin{itemize}
+    \item Parallel sorting for edge ordering
+    \item Divide-and-conquer merging
+    \item Borůvka-style component growth
+    \item Parallel Union-Find with pointer jumping
+\end{itemize}
+
+This combination enables efficient MST construction on large graphs, while maintaining correctness and scalability.
+
+
+
+
+\subsection{Key Takeaways}
+
+\begin{itemize}
+
+\item \textbf{BFS is naturally parallelizable:}  
+Level-wise exploration allows independent processing of frontier nodes.
+
+\item \textbf{Synchronization is essential for correctness:}  
+Atomic operations such as CAS prevent duplicate visits in parallel BFS.
+
+\item \textbf{Load imbalance is a major challenge:}  
+Irregular graph structures lead to uneven work distribution across processors.
+
+\item \textbf{Graph structure impacts performance:}  
+Small-diameter graphs enable higher parallelism than large-diameter graphs.
+
+\item \textbf{DFS is difficult to parallelize:}  
+Sequential dependencies and strict traversal order limit parallel execution.
+
+\item \textbf{Work-pool DFS trades order for parallelism:}  
+It enables concurrency but does not guarantee strict DFS ordering.
+
+\item \textbf{Divide-and-conquer DFS enables structured parallelism:}  
+Breaking the graph into components allows independent computation.
+
+\item \textbf{Parallel Kruskal combines multiple techniques:}  
+It uses parallel sorting, Borůvka rounds, and union-find for MST construction.
+
+\item \textbf{Efficient data structures are critical:}  
+Lock-free queues and parallel union-find improve scalability.
+
+\end{itemize}
+
+\subsection{Exercises}
+ 
+% ---------------------------------------------------------------
+\noindent\textbf{Problem 1 (Parallel BFS Complexity — Level-Wise Analysis).}
+ 
+Consider a complete binary tree with $n$ nodes and $p$ processors.
+ 
+\begin{enumerate}
+    \item[(a)] How many levels does the tree have?
+    \item[(b)] What is the work $W_d$ at level $d$ (number of edges explored)?
+    \item[(c)] Compute the ideal parallel BFS time $T_p$, including a synchronization cost of $O(1)$ per level.
+    \item[(d)] Is this graph \emph{low-diameter} or \emph{high-diameter}? How does this affect parallelism?
+\end{enumerate}
+ 
+\medskip
+\noindent\textbf{Solution.}
+ 
+\begin{enumerate}
+    \item[(a)] A complete binary tree with $n$ nodes has $L = \lfloor \log_2 n \rfloor + 1$ levels (numbered $0$ to $\lfloor \log_2 n \rfloor$).
+ 
+    \item[(b)] At level $d$, there are $2^d$ nodes. Each node in a complete binary tree has at most 2 children, so the work at level $d$ (edges to children explored) is:
+    \[
+        W_d = 2^d \cdot 2 = 2^{d+1} \quad \text{(for } d < L - 1\text{)}.
+    \]
+    Leaf nodes have no children, so $W_{L-1} = 0$.
+ 
+    \item[(c)] The total ideal parallel time sums the per-level cost plus synchronization:
+    \[
+        T_p = \sum_{d=0}^{L-2} O\!\left(\frac{W_d}{p}\right) + L \cdot O(1)
+             = \sum_{d=0}^{L-2} O\!\left(\frac{2^{d+1}}{p}\right) + O(\log n).
+    \]
+    The dominant sum telescopes geometrically:
+    \[
+        \sum_{d=0}^{L-2} \frac{2^{d+1}}{p} \approx \frac{2 \cdot 2^{L-1}}{p} = \frac{n}{p}.
+    \]
+    Therefore $T_p = O(n/p) + O(\log n)$.  
+    When $p \ll n/\log n$, the compute term dominates; when $p$ is large, synchronization dominates.
+ 
+    \item[(d)] The diameter of a complete binary tree is $O(\log n)$, making it a \emph{low-diameter} graph. This is favourable for parallelism: each BFS level contains $\Theta(n/\log n)$ nodes on average, so the frontier is wide and there is abundant per-level parallel work. A graph with diameter $O(n)$ (e.g.\ a path) would yield frontiers of constant size, drastically limiting parallelism.
+\end{enumerate}
+ 
+% ---------------------------------------------------------------
+\bigskip
+\noindent\textbf{Problem 2 (CAS Correctness in Parallel BFS).}
+ 
+Three threads $T_1$, $T_2$, $T_3$ all simultaneously discover an unvisited vertex $v$ from different parent vertices $u_1$, $u_2$, $u_3$. Initially \texttt{visited[v] = false}.
+ 
+\begin{enumerate}
+    \item[(a)] Each thread executes \texttt{if CAS(\&visited[v], false, true)}. Describe the outcome for each thread.
+    \item[(b)] Without CAS (using only a regular read-then-write), explain a specific interleaving that results in $v$ being inserted into the frontier multiple times.
+    \item[(c)] Why is it acceptable for the ``losing'' threads to simply skip insertion, even though they performed real work?
+\end{enumerate}
+ 
+\medskip
+\noindent\textbf{Solution.}
+ 
+\begin{enumerate}
+    \item[(a)] CAS is an atomic operation: the hardware guarantees that exactly one thread will atomically read \texttt{false} and write \texttt{true}. Suppose $T_1$ wins; it finds \texttt{visited[v] == false}, atomically sets it to \texttt{true}, and the condition evaluates to \texttt{true}. When $T_2$ and $T_3$ subsequently execute their CAS, they find \texttt{visited[v] == true} (the expected value \texttt{false} no longer holds), so their CAS fails and the condition evaluates to \texttt{false}. Only $T_1$ inserts $v$ into \texttt{next\_frontier}.
+ 
+    \item[(b)] Without atomic operations, consider this interleaving:
+    \begin{enumerate}
+        \item $T_1$ reads \texttt{visited[v]} $\rightarrow$ \texttt{false}.
+        \item $T_2$ reads \texttt{visited[v]} $\rightarrow$ \texttt{false} (before $T_1$ writes).
+        \item $T_1$ writes \texttt{visited[v] = true} and inserts $v$.
+        \item $T_2$ writes \texttt{visited[v] = true} (redundant) and inserts $v$ again.
+    \end{enumerate}
+    Now $v$ appears twice in \texttt{next\_frontier}. At the next level, $v$'s neighbours are processed twice, potentially corrupting distance labels and causing further duplicate insertions.
+ 
+    \item[(c)] In parallel BFS, correctness only requires that each vertex is visited \emph{at least once} and added to the frontier \emph{exactly once}. The ``losing'' threads have verified that $v$ exists and is a neighbour of their parent; the fact that another thread already handled the insertion is perfectly fine. No result is lost — BFS correctness depends on \emph{reachability}, not on \emph{which} parent is recorded. The wasted work by losing threads is bounded and does not affect the $O((V+E)/p)$ work complexity.
+\end{enumerate}
+ 
+% ---------------------------------------------------------------
+\bigskip
+\noindent\textbf{Problem 3 (Work-Pool DFS Does Not Preserve DFS Order).}
+ 
+Consider the graph with vertices $\{A, B, C, D, E\}$ and edges $A$-$B$, $A$-$C$, $B$-$D$, $B$-$E$.
+ 
+\begin{enumerate}
+    \item[(a)] List one valid sequential DFS order starting from $A$ (visiting smaller labels first).
+    \item[(b)] Now suppose two processors $P_1$ and $P_2$ share a stack initialised with $\{A\}$. $P_1$ pops $A$ and pushes $B$ and $C$. $P_2$ immediately pops $C$ while $P_1$ processes $B$. Trace the resulting visit order. Is it a valid DFS tree?
+    \item[(c)] What property of a DFS tree is violated, and why is this structurally unavoidable in a shared work-pool approach?
+\end{enumerate}
+ 
+\medskip
+\noindent\textbf{Solution.}
+ 
+\begin{enumerate}
+    \item[(a)] Sequential DFS (smaller label first) from $A$: $A \to B \to D \to E \to C$. The DFS tree has $A$-$B$, $B$-$D$, $B$-$E$, $A$-$C$ as tree edges, and there are no cross-subtree back edges.
+ 
+    \item[(b)] Trace with shared stack (LIFO):
+    \begin{itemize}
+        \item Stack: $\{A\}$. $P_1$ pops $A$ (visited), pushes neighbours $C$, $B$.
+        \item Stack: $\{C, B\}$. $P_1$ pops $B$ (visited), pushes $D$, $E$. \emph{Simultaneously} $P_2$ pops $C$ (visited). Visit order so far: $A$, then $B$ and $C$ concurrently.
+        \item $P_1$ processes $D$; $P_2$ has no more unvisited neighbours from $C$.
+        \item $P_1$ processes $E$. Final visit order: $A, (B \| C), D, E$.
+    \end{itemize}
+    $C$ is visited before the subtree of $B$ ($D$, $E$) is complete. This is \emph{not} a valid DFS tree.
+ 
+    \item[(c)] The DFS tree property violated is the \emph{nesting of discovery and finish times}: in a true DFS, when vertex $u$ is being explored, no sibling subtree may be entered until $u$'s subtree is fully finished. In a shared work-pool, any idle processor can pull any frontier vertex — including siblings of an in-progress node — breaking this nesting. Enforcing it would require serialising all stack pops, eliminating parallelism entirely. This is why the work-pool approach produces a depth-\emph{biased} parallel traversal rather than a strict DFS.
+\end{enumerate}
+ 
+% ---------------------------------------------------------------
+\bigskip
+\noindent\textbf{Problem 4 (Parallel Merge Sort Complexity).}
+ 
+The lecture states that $E$ edges can be sorted in $O\!\left(\frac{E}{p}\log\frac{E}{p}\right) + O(\log p)$ parallel time.
+ 
+\begin{enumerate}
+    \item[(a)] Explain the two phases (local sort and merge reduction) that give rise to these two terms.
+    \item[(b)] Derive the $O(\log p)$ term using the binary-search parallel merge described in the lecture.
+    \item[(c)] For $E = 10^9$ and $p = 1000$, which term dominates? What does this tell us about the scalability of the sorting phase?
+\end{enumerate}
+ 
+\medskip
+\noindent\textbf{Solution.}
+ 
+\begin{enumerate}
+    \item[(a)] \textbf{Local sort:} The $E$ edges are divided into $p$ chunks of size $E/p$. Each processor independently sorts its chunk using any $O(n \log n)$ comparison sort. Since all processors work simultaneously, this takes $O\!\left(\frac{E}{p}\log\frac{E}{p}\right)$ parallel time.
+ 
+    \textbf{Merge reduction:} The $p$ sorted chunks must be merged into one globally sorted list. A balanced binary reduction tree with $\log p$ levels is used; at each level, pairs of sorted lists are merged in parallel using the binary-search technique from the lecture.
+ 
+    \item[(b)] At each level of the merge tree, the parallel merge works as follows: pick the median of the larger array in $O(1)$, binary-search for its rank in the other array in $O(\log L)$ (where $L$ is list length), then recurse on two independent halves simultaneously. The recursion depth is $O(\log L)$, so each merge level takes $O(\log L)$ parallel time. Across $\log p$ merge levels, the total additional parallel depth is $O(\log p \cdot \log(E/p))$, which the lecture simplifies to $O(\log p)$ by treating $\log(E/p)$ as a lower-order factor relative to the local sort term.
+ 
+    \item[(c)] With $E = 10^9$ and $p = 10^3$:
+    \[
+        \frac{E}{p}\log\frac{E}{p} = 10^6 \cdot \log(10^6) \approx 10^6 \times 20 = 2 \times 10^7, \qquad \log p \approx 10.
+    \]
+    The local sort term dominates by a factor of $2 \times 10^6$. This means the bottleneck is local computation, not inter-processor merging. Adding more processors reduces the local sort cost proportionally (strong scaling), making the sorting phase highly scalable — until hardware limits such as memory bandwidth or cache effects become the binding constraint.
+\end{enumerate}
+ 
+% ---------------------------------------------------------------
+\bigskip
+\noindent\textbf{Problem 5 (Borůvka Round Trace).}
+ 
+Consider an undirected weighted graph with vertices $\{1, 2, 3, 4, 5\}$ and edges:
+$(1,2,1)$, $(1,3,3)$, $(2,3,2)$, $(2,4,4)$, $(3,4,5)$, $(4,5,6)$, $(3,5,7)$.
+ 
+\begin{enumerate}
+    \item[(a)] Each vertex begins as its own component. Perform one Borůvka round: for each component, identify the minimum-weight outgoing edge.
+    \item[(b)] List the duplicate edges selected and remove them.
+    \item[(c)] Show the components after contracting the de-duplicated edges.
+    \item[(d)] Which edges form the MST after the process converges?
+\end{enumerate}
+ 
+\medskip
+\noindent\textbf{Solution.}
+ 
+\begin{enumerate}
+    \item[(a)] Minimum outgoing edge per component:
+    \begin{itemize}
+        \item $\{1\}$: incident edges $(1,2,1),(1,3,3)$ $\Rightarrow$ selects $(1,2)$ weight $1$.
+        \item $\{2\}$: incident edges $(1,2,1),(2,3,2),(2,4,4)$ $\Rightarrow$ selects $(1,2)$ weight $1$.
+        \item $\{3\}$: incident edges $(1,3,3),(2,3,2),(3,4,5),(3,5,7)$ $\Rightarrow$ selects $(2,3)$ weight $2$.
+        \item $\{4\}$: incident edges $(2,4,4),(3,4,5),(4,5,6)$ $\Rightarrow$ selects $(2,4)$ weight $4$.
+        \item $\{5\}$: incident edges $(4,5,6),(3,5,7)$ $\Rightarrow$ selects $(4,5)$ weight $6$.
+    \end{itemize}
+ 
+    \item[(b)] Selected multiset: $(1,2),\ (1,2),\ (2,3),\ (2,4),\ (4,5)$.  
+    Duplicate: $(1,2)$ appears twice (from components $\{1\}$ and $\{2\}$).  
+    After deduplication: $\{(1,2),\ (2,3),\ (2,4),\ (4,5)\}$.
+ 
+    \item[(c)] Applying the four edges via parallel Union-Find:
+    \begin{itemize}
+        \item $(1,2)$: $\{1\} \cup \{2\} \Rightarrow \{1,2\}$.
+        \item $(2,3)$: $\{1,2\} \cup \{3\} \Rightarrow \{1,2,3\}$.
+        \item $(2,4)$: $\{1,2,3\} \cup \{4\} \Rightarrow \{1,2,3,4\}$.
+        \item $(4,5)$: $\{1,2,3,4\} \cup \{5\} \Rightarrow \{1,2,3,4,5\}$.
+    \end{itemize}
+    All five vertices merge into one super-component after a single Borůvka round.
+ 
+    \item[(d)] The MST consists of the four de-duplicated edges: $(1,2,1)$, $(2,3,2)$, $(2,4,4)$, $(4,5,6)$ with total weight $1+2+4+6=13$.
+\end{enumerate}
+ 
+% ---------------------------------------------------------------
+\bigskip
+\noindent\textbf{Problem 6 (Parallel Union-Find with Pointer Jumping).}
+ 
+An array \texttt{parent} is initialised so that \texttt{parent[i] = i} for $i \in \{1,\ldots,6\}$. Three processors simultaneously execute:
+\begin{itemize}
+    \item $P_1$: \texttt{Union(1,2)} — sets \texttt{parent[2] = 1}.
+    \item $P_2$: \texttt{Union(2,3)} — sets \texttt{parent[3] = 2}.
+    \item $P_3$: \texttt{Union(3,4)} — sets \texttt{parent[4] = 3}.
+\end{itemize}
+ 
+\begin{enumerate}
+    \item[(a)] After all three unions complete, draw (or describe) the resulting parent chain.
+    \item[(b)] How many pointer hops does \texttt{Find(4)} require to reach the root?
+    \item[(c)] Apply one round of pointer jumping (\texttt{parent[x] = parent[parent[x]]}) to every node simultaneously. Describe the updated parent array and state how many hops \texttt{Find(4)} now requires.
+    \item[(d)] Why is pointer jumping particularly well-suited for parallel execution compared to full path compression?
+\end{enumerate}
+ 
+\medskip
+\noindent\textbf{Solution.}
+ 
+\begin{enumerate}
+    \item[(a)] After all three unions the chain is:
+    \[
+    4 \to 3 \to 2 \to 1 \quad (\text{root}).
+    \]
+    Nodes 5 and 6 remain isolated (\texttt{parent[5]=5}, \texttt{parent[6]=6}).
+ 
+    \item[(b)] \texttt{Find(4)}: $4 \to 3 \to 2 \to 1$. Requires \textbf{3 hops}.
+ 
+    \item[(c)] Applying \texttt{parent[x] = parent[parent[x]]} simultaneously:
+    \begin{itemize}
+        \item Node 4: \texttt{parent[4] = parent[3] = 2}. Chain: $4 \to 2$.
+        \item Node 3: \texttt{parent[3] = parent[2] = 1}. Chain: $3 \to 1$.
+        \item Node 2: \texttt{parent[2] = parent[1] = 1}. Unchanged.
+        \item Nodes 1, 5, 6: self-loops, unchanged.
+    \end{itemize}
+    Updated chain: $4 \to 2 \to 1$. \texttt{Find(4)} now requires \textbf{2 hops}. After a second round, $4 \to 1$ directly (\textbf{1 hop}).
+
+    \item[(d)] Pointer jumping only reads \texttt{parent[x]} and \texttt{parent[parent[x]]} — both fixed at the start of the round — before writing to \texttt{parent[x]}. Since each processor operates on different nodes independently, all updates in a single round can execute simultaneously without write conflicts. In contrast, full path compression (\texttt{parent[x] = Find(x)}) requires traversing the entire path to the root before updating, introducing sequential dependencies and potential contention between threads. Each round of pointer jumping effectively halves the distance to the root, so flattening a tree of height $n$ takes $O(\log n)$ rounds. This makes pointer jumping highly suitable for parallel execution.
+\end{enumerate}
+
+
+\subsection{References}
+
+\begin{itemize}
+    \item Lecture 25, 2025--26 (Semester 2) offering of COL380: Introduction to Parallel \& Distributed Programming, taught by Prof. Subodh V. Sharma, IIT Delhi.
+    
+    \item Ananth Grama, George Karypis, Vipin Kumar, and Anshul Gupta, \textit{Introduction to Parallel Computing}, Addison-Wesley.
+\end{itemize}
+
+\section*{Contributions}
+
+The work for this lecture transcription was divided equally among group members. The contributions are as follows:
+
+\begin{itemize}
+    \item \textbf{Arpit Agrawal (2022CS11612):} Sections 1.1 (Introduction), 1.2 (Motivation: Parallelism in Graph Algorithms), 1.3.1 (Parallelism in BFS)
+    
+    \item \textbf{Kalavala Navya (2022CS51653):} Sections 1.3.2 (Parallel BFS Algorithm), 1.3.3 (Correctness and Atomic Operations), 1.3.4 (Complexity Analysis), 1.3.5 (Challenges), 1.7 (Exercises: Problems 4-6)
+    
+    \item \textbf{Arge Saurabh (2022CS11610):} Sections 1.4 (Parallel Depth-First Search) including all its subsections
+    
+    \item \textbf{Vakkalagadda Dhyeya (2022CS11073):} Sections 1.5 (Parallel Kruskal’s Algorithm) including all its subsections, 1.6 (Key Takeaways) and 1.7 (Exercises: Problems 1-3)
+\end{itemize}
