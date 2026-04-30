@@ -1,0 +1,535 @@
+% ch26.tex — Lecture 26: Parallel Algorithms (Parallel DFS)
+% Credits: Popat Nihal Alkesh (2023CS10058)
+%
+% NOTE: This chapter uses TikZ for diagrams.
+% If ppbook.cls does not already load TikZ, add the following
+% to your preamble or class file:
+%   \usepackage{tikz}
+%   \usetikzlibrary{arrows.meta,positioning,calc,fit,backgrounds}
+
+\chapter{Parallel Algorithms: Parallel DFS via Divide and Conquer}
+
+
+\section{Recap from the previous lecture}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+\begin{ppnote}
+: In the previous lecture, we began discussing \emph{Parallel DFS} and its inherent difficulty. We introduced the \emph{divide-and-conquer} approach whose first major step is computing a spanning tree via a \emph{Parallel Kruskal's Algorithm}. Specifically, we covered: (i)~parallel sorting of the edge list by weight, (ii)~Boruvka rounds where each component finds its minimum-weight outgoing edge, (iii)~deduplication of selected edges using parallel sort and exclusive prefix scan, (iv)~contraction of components into super-vertices via \emph{parallel union-find with pointer jumping}, and (v)~cross-component edge detection using \ppinline{Find(u) != Find(v)} to connect components with the minimum-weight cross edge.
+\end{ppnote}
+
+\section{Key takeaways}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+\begin{itemize}
+  \item DFS is inherently sequential due to depth exploration creating long sequential chains; naive parallelisation (e.g., exploring all neighbours simultaneously) yields a parallel traversal, \emph{not} a valid DFS tree.
+  \item The divide-and-conquer parallel DFS strategy has six high-level steps: (1)~compute a spanning tree, (2)~extract root-to-deepest-leaf path (spine), (3)~find connected components hanging off the spine, (4)~assign components to attachment vertices, (5)~recursively compute DFS trees per component in parallel, (6)~merge into one global DFS tree.
+  \item Parallel Kruskal's algorithm is a hybrid of parallel sorting and Boruvka rounds; deduplication uses parallel sort followed by exclusive prefix scan; component contraction uses parallel union-find with pointer jumping.
+  \item An \emph{Euler Tour} converts an undirected tree into a directed linked list by replacing each edge $(u,v)$ with two arcs $u \to v$ and $v \to u$, with \ppinline{next} pointers following DFS traversal order.
+  \item Parallel \emph{list ranking} via prefix sum on the Euler Tour gives depth information, enabling identification of the deepest leaf and reconstruction of the root-to-leaf spine path.
+  \item Off-spine components are discovered using pointer jumping with the rule: $\text{off\_parent}[v] = \text{parent}[v]$ if $\text{parent}[v]$ is off-spine, else $\text{off\_parent}[v] = v$.
+  \item Component attachment uses a deterministic rule: assign component $C_i$ to the \emph{deepest} spine vertex it is connected to, computed via parallel edge inspection and max-reduction.
+  \item Tree merging assigns global DFS numbers using a parallel prefix sum on an interleaved array of spine nodes and their hanging component blocks; non-tree edges are classified as back, forward, or cross edges by DFS number intervals.
+\end{itemize}
+
+
+\section{Parallel DFS: Why it is hard}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+DFS is inherently difficult to parallelise for several reasons. Depth exploration creates long sequential chains of dependencies. Constructing a \emph{valid} DFS tree in parallel is quite hard, and constructing a \emph{specific} DFS order (e.g., smallest-neighbour-first) is even harder.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  gn/.style={circle, draw, minimum size=18pt, inner sep=0pt, font=\small\bfseries},
+  level distance=1.2cm, sibling distance=1.5cm,
+  every child node/.style={gn}
+]
+  \node[gn] {A}
+    child { node {B}
+      child { node {D} }
+      child { node {E} }
+    }
+    child { node {C} };
+\end{tikzpicture}
+\caption{Naive attempt: exploring neighbours $B$ and $C$ of $A$ simultaneously yields a parallel traversal, not a valid DFS tree. True DFS would fully explore the $B$ subtree before visiting $C$.}
+\label{fig:naive-dfs}
+\end{figure}
+
+\begin{pppitfall}
+If we simply explore all neighbours (e.g., $B$ and $C$) simultaneously, the discovery pattern is no longer depth-first---it is just a parallel traversal. This is \emph{not} a valid DFS.
+\end{pppitfall}
+
+\subsection{Work-pool parallel search}
+
+One approach is a \emph{parallel depth-biased search}, which is not guaranteed to output a strict DFS tree but serves as a reasonable starting point.
+
+\begin{ppexample}
+\textbf{Algorithm:} Maintain a shared stack (or bag) of frontier vertices. Many processors repeatedly:
+\begin{enumerate}
+  \item Remove a vertex $u$ from the bag.
+  \item Inspect its adjacency list.
+  \item For each unvisited neighbour $v$, try to atomically mark it as visited.
+  \item If successful, set $\text{parent}[v] = u$ and insert $v$ into the bag.
+\end{enumerate}
+\end{ppexample}
+
+\begin{ppnote}
+: This was briefly referenced in the lecture as the ``work tool algorithm.'' The main focus of the course, however, is the divide-and-conquer strategy.
+\end{ppnote}
+
+
+\section{Divide and conquer strategy: Overview}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+The high-level steps of the divide-and-conquer parallel DFS are:
+\begin{enumerate}
+  \item \textbf{Identify a spine path} from the root to the deepest leaf in a spanning tree.
+  \item \textbf{Remove/contract} all spine vertices from the graph.
+  \item \textbf{Find connected components} hanging off the spine.
+  \item \textbf{Assign each component} to an attachment vertex on the spine.
+  \item \textbf{Recursively compute DFS trees} for each component in parallel.
+  \item \textbf{Merge} the recursive DFS trees into one global DFS tree.
+\end{enumerate}
+
+\begin{ppnote}
+: This procedure can itself be invoked recursively on each component. The result is not guaranteed to be a strict DFS tree---there is a very high probability it will be one---but two distinct components might end up connecting, thus forming cross edges.
+\end{ppnote}
+
+\newpage
+\section{Step 1: Computing a spanning tree --- Parallel Kruskal's algorithm}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+\subsection{Overview}
+
+The first step of spine identification is to compute a spanning tree $S$ of the graph. We use a hybrid algorithm that combines parallel sorting (as in Kruskal's) with Boruvka rounds.
+\\
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  gn/.style={circle, draw, minimum size=20pt, inner sep=0pt, font=\small\bfseries, fill=blue!8},
+]
+  \node[gn] (A) at (0,2) {A};
+  \node[gn] (B) at (3,2) {B};
+  \node[gn] (C) at (0,0) {C};
+  \node[gn] (D) at (3,0) {D};
+  \node[gn] (E) at (1.5,-1.3) {E};
+  \node[gn] (F) at (5,1) {F};
+
+  \draw (A) -- node[above] {\small 4} (B);
+  \draw (A) -- node[left] {\small 2} (C);
+  \draw (A) -- node[pos=0.4, below right=-1pt] {\small 5} (D);
+  \draw (B) -- node[pos=0.4, below left=-1pt] {\small 5} (C);
+  \draw (B) -- node[right] {\small 6} (D);
+  \draw (B) -- node[pos=0.4, left] {\small 3} (E);
+  \draw (C) -- node[below] {\small 8} (D);
+  \draw (C) -- node[below left] {\small 10} (E);
+  \draw (D) -- node[above right=-1pt] {\small 7} (F);
+  \draw (D) -- node[below right=-1pt] {\small 9} (E);
+  \draw (E) -- node[right] {\small 9} (F);
+\end{tikzpicture}
+\caption{The running example: a weighted undirected graph on vertices $A$--$F$. Parallel Kruskal's algorithm computes a spanning tree of this graph.}
+\label{fig:weighted-graph}
+\end{figure}
+
+\begin{ppnote}
+: One could also use parallel BFS for the MST computation. Sequential Kruskal's is dominated by $O(E \log E)$ due to sorting, whereas BFS is $O(V + E)$.
+\end{ppnote}
+
+\subsection{Parallel sorting of edges}
+
+The algorithm begins by sorting all edges by weight in parallel:
+\begin{itemize}
+  \item Use parallel merge sort: local chunks are sorted in $O\!\bigl(\tfrac{E}{p} \log \tfrac{E}{p}\bigr)$ time; a merge-reduction tree combines them in $O(\log p)$ rounds.
+  \item \textbf{Parallel merge} works by picking the median of the larger array, binary-searching for its position in the other array, and then recursively merging the four resulting segments on two processors concurrently.
+\end{itemize}
+
+\begin{ppexample}
+ Given the array $[38, 27, 43, 3, 9, 82, 10, 19]$, thread $T_1$ sorts $[38,27,43,3] \to [3,27,38,43]$ and thread $T_2$ sorts $[9,82,10,19] \to [9,10,19,82]$. The two sorted sub-arrays are then merged in parallel using the median-based strategy.
+\end{ppexample}
+
+\subsection{Boruvka rounds: minimum outgoing edges}
+
+In each Boruvka round:
+\begin{enumerate}
+  \item Each component (initially each vertex is its own component) finds its \emph{minimum-weight outgoing edge}. Each vertex is assigned to an independent processor.
+  \item Selected edges are \emph{deduplicated} because two components may pick the same edge (e.g., both $A$ and $C$ select edge $(A,C)$).
+  \item Components are contracted into super-vertices.
+\end{enumerate}
+
+\begin{ppexample}
+\textbf{Worked example (see slide).} With 6 vertices $A$--$F$, each processor finds its minimum outgoing edge:
+$P_1$: $(A,C)$ w=2;\; $P_2$: $(B,E)$ w=3;\; $P_3$: $(A,C)$ w=2;\; $P_4$: $(B,D)$ w=6;\; $P_5$: $(B,E)$ w=3;\; $P_6$: $(D,F)$ w=7. After deduplication, four unique edges remain: $(A,C)$, $(B,E)$, $(B,D)$, and $(D,F)$.
+\end{ppexample}
+
+\begin{ppnote}
+\textbf{: Deduplication mechanism.} The selected minimum edges are sorted by a canonical representation (lower-labelled vertex first). After parallel sorting, duplicate edges become contiguous. An exclusive prefix scan then removes duplicates. As sir explained: you sort according to a canonical definition where the lower-labelled vertex comes first, so $(A,C)$ from $P_1$ and $(A,C)$ from $P_3$ end up contiguous. Then an exclusive prefix scan removes the second occurrence.
+\end{ppnote}
+
+\subsection{Parallel union-find with pointer jumping}
+
+To contract components into super-vertices, we run a \emph{parallel union-find} with pointer jumping:
+\begin{itemize}
+  \item \textbf{Find} takes a vertex and returns the representative root of its component.
+  \item \textbf{Union} takes two vertices $u, v$ and merges their respective sets.
+  \item \textbf{Pointer jumping:} $\text{parent}[u] \gets \text{parent}[\text{parent}[u]]$. This is iterated to a fixed point (states stop changing), flattening the tree so that every node points directly to the root.
+  \item Each processor handles one edge and calls $\text{Union}(u, v)$ on its endpoints.
+\end{itemize}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  gn/.style={circle, draw, minimum size=18pt, inner sep=0pt, font=\small\bfseries},
+  >=Stealth,
+]
+  % Component 1
+  \node[gn, fill=yellow!15] (A1) at (0,1.5) {A};
+  \node[gn, fill=yellow!15] (C1) at (0,0) {C};
+  \draw[->, thick] (C1) -- (A1);
+  \node[below=3pt of C1, font=\small\itshape] {Comp.\ $\{A,C\}$};
+
+  % Component 2
+  \node[gn, fill=green!12] (B2) at (4.5,2.5) {B};
+  \node[above=1pt of B2, font=\scriptsize] {root (rank=1)};
+  \node[gn, fill=green!12] (E2) at (3,0.5) {E};
+  \node[gn, fill=green!12] (D2) at (4.5,0.5) {D};
+  \node[gn, fill=green!12] (F2) at (6,0.5) {F};
+  \draw[->, thick, teal!70!black] (E2) -- (B2);
+  \draw[->, thick, teal!70!black] (D2) -- (B2);
+  \draw[->, thick, orange!80!black] (F2) -- (B2);
+  \node[below=3pt of D2, font=\small\itshape] {Comp.\ $\{B,D,E,F\}$};
+  \node[right=3pt of F2, font=\scriptsize, text=orange!70!black, text width=2.2cm, align=left] {$F$ jumps to $B$ (path compression)};
+\end{tikzpicture}
+\caption{Parallel union-find after round~1. Four deduplicated edges produce two components. $F$ was originally connected to $D$, but pointer jumping compresses $F$'s parent pointer so it points directly to $B$.}
+\label{fig:union-find}
+\end{figure}
+
+\begin{ppnote}
+: This flat tree representation is \emph{not the same} as the MST. The purpose of computing flat trees is purely to identify which vertex is root of a component, not to preserve tree structure.
+\end{ppnote}
+
+\subsection{Cross-component edge detection}
+
+After forming components, we need to find the minimum-weight edge \emph{between} components:
+\begin{enumerate}
+  \item Each processor takes one edge $(u,v)$ and checks whether $\text{Find}(u) \neq \text{Find}(v)$ in $O(1)$.
+  \item If so, the edge is a cross-component edge and its weight is recorded.
+  \item A \emph{parallel min-reduction} on the collected cross-edges yields the minimum-weight edge connecting the two components.
+\end{enumerate}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  gn/.style={circle, draw, minimum size=20pt, inner sep=0pt, font=\small\bfseries},
+]
+  \node[gn, fill=yellow!15] (A) at (0,2) {A};
+  \node[gn, fill=green!12] (B) at (3,2) {B};
+  \node[gn, fill=yellow!15] (C) at (0,0) {C};
+  \node[gn, fill=green!12] (D) at (3,0) {D};
+  \node[gn, fill=green!12] (E) at (1.5,-1.3) {E};
+  \node[gn, fill=green!12] (F) at (5,1) {F};
+
+  % Tree edges (solid thick)
+  \draw[very thick, teal!70!black] (A) -- node[left] {\small 2} (C);
+  \draw[very thick, teal!70!black] (B) -- node[pos=0.4, left] {\small 3} (E);
+  \draw[very thick, teal!70!black] (B) -- node[right] {\small 6} (D);
+  \draw[very thick, teal!70!black] (D) -- node[above right=-1pt] {\small 7} (F);
+
+  % Cross-component winning edge
+  \draw[very thick, blue!70!black] (A) -- node[above, font=\small\bfseries, text=blue!70!black] {4 (R2)} (B);
+
+  % Non-tree edges (dashed)
+  \draw[densely dashed, gray] (A) -- (D);
+  \draw[densely dashed, gray] (B) -- (C);
+  \draw[densely dashed, gray] (C) -- (D);
+  \draw[densely dashed, gray] (C) -- (E);
+  \draw[densely dashed, gray] (D) -- (E);
+  \draw[densely dashed, gray] (E) -- (F);
+
+  % Component backgrounds
+  \begin{scope}[on background layer]
+    \node[fit=(A)(C), rounded corners, draw=orange!60, fill=orange!5, inner sep=8pt] {};
+    \node[fit=(B)(D)(E)(F), rounded corners, draw=teal!60, fill=teal!5, inner sep=8pt] {};
+  \end{scope}
+\end{tikzpicture}
+\caption{Cross-component edge detection. Components $\{A,C\}$ (yellow) and $\{B,D,E,F\}$ (green) are connected by edge $(A,B)$ with weight~4, found via parallel min-reduction. Solid coloured edges are spanning tree edges; dashed are non-tree edges.}
+\label{fig:cross-component}
+\end{figure}
+
+\begin{ppnote}
+\textbf{: Why was edge $AB$ not found earlier?} A student asked why edge $AB$ (weight~4) was not used during component formation. Sir clarified: both $A$ and $B$ had other smaller edges that led to their respective component formation ($(A,C)$ with weight~2 and $(B,E)$ with weight~3). So $AB$ could not factor in during that round. But once the components were constructed, the cross-component search found $AB$ as the minimum edge connecting the two components.
+\end{ppnote}
+
+
+\section{Step 2: Extracting the root-to-leaf path (spine)}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+With a spanning tree $S$ computed, the next step is to extract a path $P$ from the root to the \emph{deepest} leaf. The sub-steps are: (i)~compute an Euler Tour in parallel, (ii)~perform parallel list ranking via prefix sum to determine depths, (iii)~find the deepest leaf and reconstruct the path.
+
+\subsection{Computing an Euler Tour in parallel}
+
+Replace each undirected tree edge $(u,v)$ with two directed arcs $u \to v$ and $v \to u$. For each arc, compute a \ppinline{next} pointer that follows the DFS traversal order of the tree.
+
+\begin{ppkey}
+\textbf{Rule 1:} $\text{next}(u \to v)$ is the first arc out of $v$ going to $v$'s first child. If $v$ is a leaf, then $\text{next}(u \to v) = v \to u$ (return immediately).
+
+\textbf{Rule 2:} $\text{next}(v \to u)$ is the next arc from $u$ to the child of $u$ after $v$ in the adjacency list. If $v$ was the last child of $u$, then $\text{next}(v \to u) = u \to \text{parent}(u)$.
+
+\textbf{Termination:} If the root's last child's return arc wraps back to the first arc out of the root, the tour is complete.
+\end{ppkey}
+
+\begin{ppnote}
+\textbf{: How ``first child'' is chosen?} This is a design decision: it could be the minimum-labelled vertex, the minimum-weighted edge, or simply the first entry in the adjacency list. In the worked example, $D$ was chosen before $E$ (as a child of $B$) because $D$ has a smaller label.
+\end{ppnote}
+
+\begin{ppnote}
+\textbf{: $O(1)$ per processor.} Computing the Euler Tour is not done in rounds---it is an $O(1)$ computation per edge. Every edge is assigned to one processor, which determines its \ppinline{next} pointer by applying the two rules above.
+\end{ppnote}
+
+\subsection{Worked example: Euler Tour}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  gn/.style={circle, draw, minimum size=18pt, inner sep=0pt, font=\small\bfseries, fill=green!10},
+]
+  \node[gn] (A) at (0,1.5) {A};
+  \node[gn] (B) at (3,1.5) {B};
+  \node[gn] (C) at (-1,-0.5) {C};
+  \node[gn] (D) at (2,-0.5) {D};
+  \node[gn] (E) at (4,-0.5) {E};
+  \node[gn] (F) at (5.5,1.5) {F};
+
+  \draw[very thick, teal!70!black] (A) -- node[above] {\small 4} (B);
+  \draw[very thick, teal!70!black] (A) -- node[left] {\small 2} (C);
+  \draw[very thick, teal!70!black] (B) -- node[left] {\small 6} (D);
+  \draw[very thick, teal!70!black] (B) -- node[right] {\small 3} (E);
+  \draw[very thick, teal!70!black] (D) -- node[above] {\small 7} (F);
+\end{tikzpicture}
+\caption{The spanning tree $S$ rooted at $A$, used for the Euler Tour. Children ordered by label: $A$'s children are $\{B, C\}$; $B$'s children are $\{D, E\}$.}
+\label{fig:spanning-tree}
+\end{figure}
+
+For the spanning tree in Figure~\ref{fig:spanning-tree}, the Euler Tour yields the following sequence of arcs:
+
+\begin{center}
+\small
+\resizebox{\textwidth}{!}{
+\begin{tabular}{|c|c|c|c|c|c|c|c|c|c|}
+\hline
+pos 0 & pos 1 & pos 2 & pos 3 & pos 4 & pos 5 & pos 6 & pos 7 & pos 8 & pos 9 \\
+\hline
+$A{\to}B$ & $B{\to}D$ & $D{\to}F$ & $F{\to}D$ & $D{\to}B$ & $B{\to}E$ & $E{\to}B$ & $B{\to}A$ & $A{\to}C$ & $C{\to}A$ \\
+$\downarrow$ down & $\downarrow$ down & $\downarrow$ down & $\uparrow$ up & $\uparrow$ up & $\downarrow$ down & $\uparrow$ up & $\uparrow$ up & $\downarrow$ down & $\uparrow$ up \\
+\hline
+\end{tabular}
+}
+\end{center}
+\newpage
+\subsection{Parallel list ranking via prefix sum}
+
+Each arc in the Euler Tour is assigned an accumulator value: the edge weight for ``down'' arcs, and $0$ for ``up'' arcs. A parallel prefix sum on these values gives depth/distance information for each node. The arc with maximum prefix sum value identifies the deepest leaf.
+
+\begin{ppexample}
+\textbf{Result.} After prefix sum, the arc $D \to F$ has the highest accumulated value (17), identifying $F$ as the deepest leaf. The path is then reconstructed from $F$ back to the root: $A \to B \to D \to F$.
+\end{ppexample}
+
+\begin{ppnote}
+\textbf{: Simpler alternatives.} Sir acknowledged that the Euler Tour approach is not strictly necessary for extracting the spine. One could directly identify leaves from the MST, use the known depth information, and for the deepest leaf run pointer-chasing back to the root.
+\end{ppnote}
+
+\newpage
+
+\section{Step 3: Finding connected components off the spine}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+Once the spine $P = A \to B \to D \to F$ is identified, we remove/contract all spine vertices from the graph and find connected components hanging off the spine using parallel union-find with pointer jumping.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  gn/.style={circle, draw, minimum size=20pt, inner sep=0pt, font=\small\bfseries},
+  >=Stealth,
+]
+  % Spine nodes
+  \node[gn, very thick, draw=brown!70!black, fill=yellow!15] (A) at (0,0) {A};
+  \node[above=1pt of A, font=\scriptsize] {d=0};
+  \node[gn, very thick, draw=brown!70!black, fill=yellow!15] (B) at (3,0) {B};
+  \node[above=1pt of B, font=\scriptsize] {d=1};
+  \node[gn, very thick, draw=brown!70!black, fill=yellow!15] (D) at (6,0) {D};
+  \node[above=1pt of D, font=\scriptsize] {d=2};
+  \node[gn, very thick, draw=brown!70!black, fill=yellow!15] (F) at (9,0) {F};
+  \node[above=1pt of F, font=\scriptsize] {d=3};
+
+  % Spine edges
+  \draw[very thick, brown!70!black] (A) -- node[above] {\small 4} (B);
+  \draw[very thick, brown!70!black] (B) -- (D);
+  \draw[very thick, brown!70!black] (D) -- node[above] {\small 7} (F);
+
+  % Component 1: C hangs off A
+  \node[gn, fill=green!15, draw=teal, dashed] (C) at (0,-2) {C};
+  \draw[dashed, teal, thick, ->] (C) -- node[left, font=\scriptsize, text=teal] {attaches to $A$} (A);
+
+  % Component 2: E hangs off B
+  \node[gn, fill=green!15, draw=teal, dashed] (E) at (4.5,-2) {E};
+  \draw[dashed, teal, thick, ->] (E) -- node[right, font=\scriptsize, text=teal] {attaches to $B$} (B);
+
+  % Component boxes
+  \node[below=3pt of C, font=\scriptsize\itshape, text=teal] {comp\_1 hangs off $A$};
+  \node[below=3pt of E, font=\scriptsize\itshape, text=teal] {comp\_2 hangs off $B$};
+\end{tikzpicture}
+\caption{Spine $P = A \to B \to D \to F$ with hanging components. Component~1 ($\{C\}$) attaches to $A$; component~2 ($\{E\}$) attaches to $B$.}
+\label{fig:spine-components}
+\end{figure}
+% \newpage
+\begin{ppkey}
+The key rule for determining off-spine parents:
+\begin{itemize}
+  \item For each off-spine node $v$: if $\text{parent}[v]$ is also off-spine, then $\text{off\_parent}[v] = \text{parent}[v]$.
+  \item If $\text{parent}[v]$ is on the spine, then $\text{off\_parent}[v] = v$ (i.e., $v$ becomes its own representative, since we do not want to cross into spine vertices).
+\end{itemize}
+At each round, every processor simultaneously executes:
+\[
+  \text{off\_parent}[v] = \text{off\_parent}[\text{off\_parent}[v]]
+\]
+\end{ppkey}
+
+\begin{ppexample}
+With spine $A$--$B$--$D$--$F$: node $C$ hangs off $A$ (component~1), and node $E$ hangs off $B$ (component~2). Since $C$'s parent $A$ is on the spine, $\text{off\_parent}[C] = C$, making $C$ the root of its own off-spine component. Similarly $\text{off\_parent}[E] = E$.
+\end{ppexample}
+
+
+\section{Step 4: Assigning components to attachment vertices}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+A component $C_i$ may have edges to \emph{multiple} spine vertices. We need a deterministic, unique assignment.
+
+\begin{ppkey}
+\textbf{Rule:} Assign component $C_i$ to the \emph{deepest} spine vertex in $P$ that it is connected to.
+\end{ppkey}
+
+The parallel algorithm is:
+\begin{enumerate}
+  \item Inspect all edges $(u, v_j)$ where $u \in C_i$ and $v_j \in P$, in parallel.
+  \item For each such edge, record the depth of $v_j$.
+  \item Compute the maximum such $j$ (i.e., the deepest spine vertex) via parallel max-reduction.
+  \item Attach $C_i$ to $v_j$.
+\end{enumerate}
+
+\begin{ppnote}
+: This step uses the \emph{full original graph} (not just the spanning tree), since there could be many edges from nodes within a component to vertices on the spine, and one must determine the correct attachment point.
+\end{ppnote}
+
+
+\section{Step 5: Recursive DFS on components}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+Each component $C_i$ rooted at its attachment vertex $v_j$ becomes an independent recursive sub-problem. For each $C_i$, with $\text{root}_i$ being the first entry vertex in $C_i$, we invoke $\text{DFS}(C_i, \text{root}_i)$.
+
+The recursive calls are \emph{independent} and run in parallel. One can choose the root deterministically from the first edge in the adjacency list or the smallest endpoint label.
+
+\begin{ppnote}
+: Within each recursive call, the entire six-step divide-and-conquer cycle can be re-invoked. This means each component is further decomposed into its own spine, off-spine components, and so on.
+\end{ppnote}
+
+
+\section{Step 6: Merging into a global DFS tree}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+\subsection{Merge invariants}
+
+A DFS tree merge must satisfy three invariants:
+\begin{itemize}
+  \item \textbf{I1:} The attachment edge $(\text{spine\_node} \to C_i\text{\_root})$ becomes a tree edge in the merged DFS tree.
+  \item \textbf{I2:} DFS numbering respects pre-order: a spine node is numbered before all nodes in its hanging component.
+  \item \textbf{I3:} Non-tree crossing edges become back-edges or cross-edges classified by DFS number intervals.
+\end{itemize}
+
+\subsection{Computing global DFS numbers (parallel prefix sum)}
+
+\textbf{Step 1: Compute sizes and offsets.}
+\begin{itemize}
+  \item For each component $C_i$ hanging off spine node $s$, compute the size of $C_i$ via parallel reduction in $O(\log_2 n)$.
+  \item Construct an interleaved array of spine nodes and their hanging component blocks. Each spine node contributes~1 (for itself); each component block contributes its size. Empty blocks contribute~0.
+  \item Apply a \emph{parallel prefix sum} on this contribution array to give each slot its global DFS start number.
+\end{itemize}
+
+The global DFS number of spine node $s_k$ is:
+\[
+  \text{dfs}[s_k] = k + \sum_{j < k} \text{block\_size}[s_j]
+\]
+
+\begin{figure}[ht]
+\centering
+
+% top part
+\includegraphics[width=\textwidth]{parallel_merging_part_1.png}
+
+\vspace{1.0em}
+
+% middle text
+{\Large Apply parallel prefix sum on this array $\rightarrow$ gives each slot its global DFS start number}
+
+\vspace{1.2em}
+
+% bottom part
+\includegraphics[width=0.72\textwidth]{parallel_merging_part_2.png}
+
+\caption{Parallel tree merging and global DFS numbering.}
+\label{fig:prefix-sum-merge}
+\end{figure}
+
+\begin{ppexample}
+\textbf{Worked example.} With spine $A$--$B$--$D$--$F$, component $\{C\}$ hangs off $A$ (size~1), component $\{E\}$ hangs off $B$ (size~1), $D$ and $F$ have no hanging components (size~0). The contribution array is $[1, 1, 1, 1, 1, 0, 1, 0]$. After prefix sum, the final DFS pre-order sequence is: $A=0,\; C=1,\; B=2,\; E=3,\; D=4,\; F=5$.
+\end{ppexample}
+
+\subsection{Edge classification}
+
+\textbf{Step 2: Tag all non-tree edges.} For a non-tree edge $(u, v)$:
+\begin{itemize}
+  \item \textbf{Forward edge:} $\text{dfs}[u] < \text{dfs}[v]$ and $\text{dfs}[v] \leq \text{dfs}[u] + \text{size}[u] - 1$.
+  \item \textbf{Back edge:} $\text{dfs}[v] < \text{dfs}[u]$ and $\text{dfs}[u] \leq \text{dfs}[v] + \text{size}[v] - 1$ (i.e., $u$ is a descendant of $v$).
+  \item \textbf{Cross edge:} Otherwise.
+\end{itemize}
+
+\begin{ppnote}
+: Everything up to this point has been deterministic; heuristics during merging may require a final validation pass to verify the DFS property.
+\end{ppnote}
+
+
+\section{Depth assignment discussion}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+During class, a student asked how depth levels are assigned to nodes in the spanning tree. Sir clarified the mechanism:
+
+\begin{itemize}
+  \item When a component is first constructed (e.g., component rooted at $B$), nodes are assigned depths relative to the local root. So $B$ is at depth~0, $D$ and $E$ at depth~1, $F$ at depth~2.
+  \item When component $\{B,D,E,F\}$ gets attached to component $\{A,C\}$ with $A$ as the global root, all depths in the second component are incremented by one. $B$ shifts to depth~1, $D$ and $E$ to depth~2, $F$ to depth~3.
+  \item This increment is an $O(1)$ per-node operation (each node assigned to a processor) and can be done in one parallel step.
+\end{itemize}
+
+\begin{ppnote}
+: The flat tree structure from union-find (where all nodes point directly to the root $B$) is different from the actual MST structure. The flat tree is only used to identify component membership; the actual parent-child relationships and depths come from the spanning tree edges.
+\end{ppnote}
+
+
+
+
+\section{Exercises (with solutions)}
+% Credits: Popat Nihal Alkesh (2023CS10058)
+
+\begin{ppexercises}
+  \ppexercise{\textbf{Deduplication.} In the Boruvka round example, explain step by step how edges $(A,C)$ and $(B,E)$ are deduplicated.
+  \par\smallskip\textbf{Solution.} Each processor independently finds its minimum outgoing edge. After collecting all 6 selected edges, they are sorted by canonical form (lower-labelled vertex first): $(A,C), (A,C), (B,D), (B,E), (B,E), (D,F)$. Now duplicates are adjacent. An exclusive prefix scan marks the second occurrence of each duplicate for removal, leaving 4 unique edges: $(A,C), (B,D), (B,E), (D,F)$.}
+
+  \ppexercise{\textbf{Pointer jumping.} Starting with components $\{A,C\}$ and $\{B,D,E,F\}$ where $D \to B$, $E \to B$, $F \to D$, show how pointer jumping flattens the second component.
+  \par\smallskip\textbf{Solution.} Initially: $\text{parent}[D]=B$, $\text{parent}[E]=B$, $\text{parent}[F]=D$, $\text{parent}[B]=B$. After one round of pointer jumping ($\text{parent}[v] \gets \text{parent}[\text{parent}[v]]$): $\text{parent}[F] = \text{parent}[D] = B$. Now all nodes point to $B$: the tree is flat. Fixed point is reached.}
+
+  \ppexercise{\textbf{Euler Tour next pointers.} For the spanning tree rooted at $A$ with edges $\{(A,B), (B,D), (B,E), (D,F), (A,C)\}$ and children ordered by label, verify the \ppinline{next} pointer for the arc $D \to B$ (an ``up'' arc).
+  \par\smallskip\textbf{Solution.} By Rule~2: $\text{next}(D \to B)$ should be the next arc from $B$ to the child of $B$ after $D$. $B$'s children (by label order) are $D, E$. After $D$, the next child is $E$. So $\text{next}(D \to B) = B \to E$.}
+
+  \ppexercise{\textbf{Off-spine components.} Given spine $A$--$B$--$D$--$F$ and spanning tree edges $\{(A,C), (A,B), (B,D), (B,E), (D,F)\}$, compute $\text{off\_parent}$ for all non-spine nodes.
+  \par\smallskip\textbf{Solution.} Non-spine nodes are $C$ and $E$. For $C$: $\text{parent}[C] = A$, which is on the spine, so $\text{off\_parent}[C] = C$. For $E$: $\text{parent}[E] = B$, which is on the spine, so $\text{off\_parent}[E] = E$. Both form singleton components. $C$ attaches to $A$ (depth~0), $E$ attaches to $B$ (depth~1).}
+
+  \ppexercise{\textbf{Global DFS numbering.} Given the interleaved contribution array $[1, 1, 1, 1, 1, 0, 1, 0]$ for the sequence [spine~$A$, block($A$), spine~$B$, block($B$), spine~$D$, block($D$), spine~$F$, block($F$)], compute the prefix sum and assign global DFS numbers.
+  \par\smallskip\textbf{Solution.} Exclusive prefix sum: $[0, 1, 2, 3, 4, 5, 5, 6]$. So $A$ gets DFS number~0, block($A$) = $\{C\}$ starts at~1 (so $C = 1$), $B$ gets~2, block($B$) = $\{E\}$ starts at~3 (so $E = 3$), $D$ gets~4, block($D$) is empty, $F$ gets~5. Final pre-order: $A=0, C=1, B=2, E=3, D=4, F=5$.}
+\end{ppexercises}
