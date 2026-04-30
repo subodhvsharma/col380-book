@@ -1,0 +1,580 @@
+% chapters/ch20.tex
+% Lecture 20 — MPI Collectives
+% Subodh Sharma | March 30, 2026
+
+\chapter{Lecture 20}
+
+\section{MPI DataTypes}
+ 
+\ppterm{MPI\_Datatype} objects are used to describe the type of data communicated
+between processes. The built-in primitive types include:
+ 
+\begin{itemize}
+  \item \ppinline{MPI\_CHAR}, \ppinline{MPI\_SHORT}, \ppinline{MPI\_INT},
+        \ppinline{MPI\_LONG}, \ppinline{MPI\_LONG\_LONG\_INT},
+        \ppinline{MPI\_FLOAT}, \ppinline{MPI\_DOUBLE},
+        \ppinline{MPI\_BYTE}, \ppinline{MPI\_WCHAR}
+  \item Signed and unsigned variants of the integral types
+\end{itemize}
+ 
+MPI also supports \ppterm{Derived Datatypes}: user-defined types constructed over
+primitive types. MPI has no intrinsic knowledge of the language-level layout of
+composite types such as \ppinline{struct} or \ppinline{union}. Instead, derived
+types are described via a \ppterm{typemap}:
+\[
+  \bigl\{(\text{type}_0,\,\text{disp}_0),\;\ldots,\;(\text{type}_N,\,\text{disp}_N)\bigr\}
+\]
+where the $i$-th entry is of type $\text{type}_i$ and begins at byte offset
+$\text{base} + \text{disp}_i$.
+ 
+%-----------------------------------------------------------------------
+\subsection{Derived DataTypes: \texttt{MPI\_Type\_create\_struct}}
+ 
+\begin{ppexample}
+\textbf{ of \ppinline{MPI\_Type\_create\_struct}.}
+The lifecycle of any derived datatype follows four steps:
+\begin{enumerate}
+  \item \textbf{Construct} — define the typemap using an MPI type constructor.
+  \item \textbf{Commit} — call \ppinline{MPI\_Type\_commit} to make the type
+        usable in communication.
+  \item \textbf{Use} — pass the type as the \ppinline{MPI\_Datatype} argument
+        in send/receive calls.
+  \item \textbf{Free} — release the type with \ppinline{MPI\_Type\_free} when
+        no longer needed.
+\end{enumerate}
+\end{ppexample}
+
+ The following program registers a struct with an \ppinline{int} and a \ppinline{double} field.
+ 
+\begin{ppprogram}{Registering a struct with \texttt{MPI\_Type\_create\_struct}}{prog:mpi-struct}
+\begin{lstlisting}[language=MPI]
+typedef struct {
+    int    id;
+    double value;
+} Item;
+ 
+/* There are 2 blocks: one int and one double */
+int          blocklengths[2] = {1, 1};
+MPI_Aint     displacements[2];
+MPI_Datatype types[2] = {MPI_INT, MPI_DOUBLE};
+ 
+/* Compute correct byte offsets */
+MPI_Aint base;
+Item x;
+MPI_Get_address(&x,       &base);
+MPI_Get_address(&x.id,    &displacements[0]);
+MPI_Get_address(&x.value, &displacements[1]);
+ 
+displacements[0] -= base;
+displacements[1] -= base;
+ 
+/* Create and commit the derived datatype */
+MPI_Datatype item_type;
+MPI_Type_create_struct(2, blocklengths, displacements,
+                       types, &item_type);
+MPI_Type_commit(&item_type);
+\end{lstlisting}
+\end{ppprogram}
+ 
+%-----------------------------------------------------------------------
+\subsection{Derived DataTypes: \texttt{MPI\_Type\_contiguous}}
+ 
+\begin{ppexample}
+\textbf{ of \ppinline{MPI\_Type\_contiguous}.}
+This constructor creates a new datatype consisting of exactly $N$ back-to-back
+copies of an existing \ppinline{oldtype}. It is most useful when the base type
+is itself a derived (and potentially non-contiguous) type.
+ 
+\begin{ppnote}
+  If the base type is non-contiguous in memory, \ppinline{MPI\_Type\_contiguous}
+  replicates the \emph{extent} of the base type, not just its content — gaps are
+  preserved between copies.
+\end{ppnote}
+\end{ppexample}
+ 
+The following example creates a type \ppinline{four\_ints} that packs four
+consecutive \ppinline{MPI\_INT} values, so that \ppinline{count = 1} in a send
+call refers to four integers at once.
+
+\begin{ppprogram}{Creating a contiguous block of four integers}{prog:mpi-contiguous}
+
+\begin{lstlisting}[language=MPI]
+MPI_Datatype four_ints;
+MPI_Type_contiguous(4, MPI_INT, &four_ints);
+MPI_Type_commit(&four_ints);
+ 
+/* now count = 1 means 4 ints */
+MPI_Send(a, 1, four_ints, 1, 0, MPI_COMM_WORLD);
+ 
+MPI_Type_free(&four_ints);
+\end{lstlisting}
+\end{ppprogram}
+
+%-----------------------------------------------------------------------
+\subsection{Derived DataTypes: \texttt{MPI\_Type\_vector}}
+ 
+\begin{ppexample}
+\textbf{ of \ppinline{MPI\_Type\_vector}.}
+This constructor creates a strided, regular pattern: a specified number of
+equal-sized blocks, equally spaced in memory. The signature is:
+ 
+\begin{lstlisting}[language=MPI]
+MPI_Type_vector(count, blocklength, stride, oldtype, &newtype);
+\end{lstlisting}
+ 
+\noindent
+Here \ppinline{count} blocks of \ppinline{blocklength} copies of
+\ppinline{oldtype} are placed with a gap of \ppinline{stride} elements (in units
+of \ppinline{oldtype}) between successive block starts. A practical use-case is
+extracting a single column from a row-major two-dimensional array.
+ 
+\begin{ppnote}
+  To specify the stride in bytes rather than in multiples of the known type, use
+  \ppinline{MPI\_Type\_create\_hvector} instead.
+\end{ppnote}
+\end{ppexample}
+ 
+
+The following example extracts a column from a $4 \times 4$ \ppinline{double} array using a strided vector type.
+
+	
+\begin{ppprogram}{Extracting a matrix column with \texttt{MPI\_Type\_vector}}{prog:mpi-vector}
+\begin{lstlisting}[language=MPI]
+double       A[4][4];
+MPI_Datatype col_t;
+ 
+/* 4 blocks, 1 element per block, stride 4 doubles */
+MPI_Type_vector(4, 1, 4, MPI_DOUBLE, &col_t);
+MPI_Type_commit(&col_t);
+ 
+/* send column 2 starting at &A[0][2] */
+MPI_Send(&A[0][2], 1, col_t, 1, 0, MPI_COMM_WORLD);
+ 
+MPI_Type_free(&col_t);
+\end{lstlisting}
+\end{ppprogram}
+
+%-----------------------------------------------------------------------
+%-----------------------------------------------------------------------
+\subsection{Derived DataTypes: \texttt{MPI\_Type\_indexed}}
+ 
+Unlike \ppinline{MPI\_Type\_vector}, \ppinline{MPI\_Type\_indexed} allows
+blocks of \emph{different} sizes at \emph{arbitrary} offsets, making it suited
+for \ppterm{non-uniform gather} patterns such as a sparse row or matrix triangle.
+
+ 
+\begin{ppexample}
+\textbf{Example of \ppinline{MPI\_Type\_indexed}.}
+Consider selecting 7 elements from a flat integer array in 5 non-uniformly
+sized and spaced blocks:
+\[
+  \text{count} = 5, \quad
+  \text{blocklengths} = [2,\,1,\,1,\,1,\,2], \quad
+  \text{offsets} = [0,\,4,\,6,\,8,\,10]
+\]
+This picks elements at positions $0$--$1$, $4$, $6$, $8$, and $10$--$11$ —
+a pattern no regular stride could express.
+\end{ppexample}
+
+\begin{ppprogram}{Non-uniform gather pattern with \texttt{MPI\_Type\_indexed}}{prog:mpi-indexed}
+\begin{lstlisting}[language=MPI]
+int blocklengths[5] = {2, 1, 1, 1, 2};
+int offsets[5]      = {0, 4, 6, 8, 10};
+
+MPI_Datatype indexed_t;
+MPI_Type_indexed(5, blocklengths, offsets,
+                 MPI_INT, &indexed_t);
+MPI_Type_commit(&indexed_t);
+\end{lstlisting}
+\end{ppprogram}
+
+%===========================================================================
+\section{Collective Communication}
+ 
+Collective operations require \emph{all} processes in a communicator to
+participate — no process may skip a collective call that the others are
+executing. Before examining the individual primitives, two foundational design
+questions deserve careful answers.
+ 
+\subsection{Are Collectives Always Synchronising?}
+ 
+\textbf{No.} A blocking collective only guarantees \ppterm{local completion}
+— the calling process's buffers are safe to reuse — but does not guarantee
+that every other rank has also returned. The only collective the standard
+defines as globally synchronising is \ppinline{MPI\_Barrier}.
+ 
+
+\begin{ppnote}
+  Many implementations do introduce an implicit synchronisation point in
+  practice, but relying on this is non-portable. Use \ppinline{MPI\_Barrier}
+  explicitly when global synchronisation is required.
+\end{ppnote}
+ 
+ 
+\subsection{Do Collectives Carry Ordering Semantics?}
+ 
+Collectives on the same communicator must be issued in the \textbf{same order}
+by all processes — they are matched by order of issue, not by tag.
+ 
+\begin{pppitfall}
+  Divergent control flow (e.g.\ one rank entering a different branch and
+  calling a different collective) is undefined behaviour and will typically
+  deadlock or corrupt results.
+\end{pppitfall}
+ 
+ 
+\subsection{Why Use Collectives?}
+ 
+Two principal reasons motivate collectives over hand-rolled point-to-point code:
+ 
+\begin{enumerate}
+  \item \textbf{Reduced code bloat.} A single \ppinline{MPI\_Bcast} replaces
+        $N-1$ individual \ppinline{MPI\_Send} calls.
+  \item \textbf{Higher efficiency.} 
+    \begin{itemize}
+      \item A broadcast implemented via point-to-point sends by the root incurs
+            $O(N)$ NIC traffic at a single node, saturating its bandwidth.
+    \item Using \ppterm{recursive doubling},
+        complexity drops to $O(\log N)$: in each round $k$, every informed
+        process forwards to a partner at distance $2^{k-1}$, completing in
+        $\lceil \log_2 N \rceil$ rounds for $N=8$:
+        \begin{itemize}
+          \item Round 1: $0 \to 1$ \hfill (2 informed)
+          \item Round 2: $0 \to 2,\; 1 \to 3$ \hfill (4 informed)
+          \item Round 3: $0 \to 4,\; 1 \to 5,\; 2 \to 6,\; 3 \to 7$ \hfill (8 informed)
+        \end{itemize}
+        
+        \item MPI implementations additionally exploit physical topology — on an
+        InfiniBand fat-tree, a topology-aware collective can replace 8
+        point-to-point messages with a single InfiniBand message.
+        \end{itemize}
+\end{enumerate}
+
+
+
+%===========================================================================
+\section{Collective Communication Primitives}
+
+%-----------------------------------------------------------------------
+%-----------------------------------------------------------------------
+\subsection{\texttt{MPI\_Bcast}}
+
+The \ppinline{MPI\_Bcast} routine distributes a message from one designated \ppterm{root} process to every other process in the communicator.
+
+\begin{ppprogram}{Signature of \texttt{MPI\_Bcast}}{prog:mpi-bcast}
+\begin{lstlisting}[language=MPI]
+int MPI_Bcast(
+    void *buffer,          /* Start buffer address */
+    int count,             /* Number of entries */
+    MPI_Datatype datatype, /* Entry data type */
+    int root,              /* Rank of root process */
+    MPI_Comm comm          /* Communicator */
+);
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{itemize}
+    \item \textbf{Blocking Nature:} This is a \ppterm{blocking} call; the buffer can be safely reused only after the function returns.
+    \item \textbf{Requirements:} The \ppinline{root} rank and \ppinline{comm} must be identical across all participating processes.
+    \item \textbf{Non-blocking Variant:} \ppinline{MPI\_Ibcast} allows communication to overlap with computation but must be completed with \ppinline{MPI\_Wait} or \ppinline{MPI\_Test}.
+\end{itemize}
+
+%-----------------------------------------------------------------------
+\subsection{\texttt{MPI\_Reduce} and \texttt{MPI\_Scan}}
+
+\ppinline{MPI\_Reduce} performs a binary reduction (e.g., summation, maximum, or logical AND) across all ranks, delivering the result to a single root.
+
+\begin{ppprogram}{Signature of \texttt{MPI\_Reduce}}{prog:mpi-reduce}
+\begin{lstlisting}[language=MPI]
+/* Performs a global sum and delivers result to Rank 0 */
+MPI_Reduce(
+    &local_val,      /* Local value to be reduced */
+    &result,         /* Buffer to receive result(root) */
+    1,               /* Number of elements */
+    MPI_DOUBLE,      /* Data type */
+    MPI_SUM,         /* Reduction operation */
+    0,               /* Rank of root process */
+    MPI_COMM_WORLD   /* Communicator */
+);
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.9\linewidth]{figures/image_3.3.2.png}
+    \caption{Tree-based reduction pattern : Partial values are combined in simultaneous rounds until the global sum reaches the root.}
+    \label{fig:mpi_reduce_tree}
+\end{figure}
+
+\ppinline{MPI\_Scan} implements an \ppterm{inclusive prefix scan}, where each rank $r$ receives the reduction of values from ranks $0$ through $r$. This is essential for algorithms requiring cumulative offsets.
+
+%-----------------------------------------------------------------------
+\subsection{\texttt{MPI\_Gather} and Variants}
+
+These primitives aggregate distinct data segments between a root and other ranks.
+
+\begin{itemize}
+    \item \ppinline{MPI\_Gather}: Every rank sends data to the root, which concatenates them in rank order.
+    \item \ppinline{MPI\_Scatter}: The inverse of gather; the root distributes segments of a large buffer to each rank.
+    \item \ppinline{MPI\_Allgather}: Every rank receives the concatenated data from all other ranks; there is no designated root.
+    \item \textbf{Vector Variants:} \ppinline{MPI\_Gatherv} and \ppinline{MPI\_Scatterv} allow for non-uniform data sizes per rank.
+\end{itemize}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.9\linewidth]{figures/image_3.3.3.png}
+    \caption{Data aggregation patterns: Comparison of \ppinline{MPI\_Gather} (results at root only) vs. \ppinline{MPI\_Allgather} (results on every process).}
+    \label{fig:gather_variants}
+\end{figure}
+
+%-----------------------------------------------------------------------
+\subsection{\texttt{MPI\_Alltoall}}
+
+In an \ppinline{MPI\_Alltoall} operation, every rank sends a distinct block to every other rank, performing a complete \ppterm{matrix transpose} of the distributed data.
+
+\begin{ppprogram}{Signature of \texttt{MPI\_Alltoall}}{prog:mpi-alltoall}
+\begin{lstlisting}[language=MPI]
+/* Performs a complete data transpose across the communicator */
+int MPI_Alltoall(
+    const void *sendbuf,   /* Send buffer */
+    int sendcount,         /* Elements per rank */
+    MPI_Datatype sendtype, /* Send data type */
+    void *recvbuf,         /* Receive buffer */
+    int recvcount,         /* Elements from each rank */
+    MPI_Datatype recvtype, /* Receive data type */
+    MPI_Comm comm          /* Communicator */
+);
+\end{lstlisting}
+\end{ppprogram}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.8\linewidth]{figures/image_3.3.4.png}
+    \caption{Matrix transpose pattern: Each rank $i$ distributes its $j$-th chunk to the $j$-th rank's $i$-th receive slot.}
+    \label{fig:alltoall_transpose}
+\end{figure}
+
+\subsubsection{The Bruck Algorithm}
+To avoid the $O(N^2)$ message complexity of a naive implementation, MPI often uses the \ppterm{Bruck algorithm}. This algorithm uses a logarithmic number of steps ($\lceil \log N \rceil$) where processes exchange increasingly larger accumulated buffers with partners at distances of $2^k$ (Depicted in figure 3.4).
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.8\linewidth]{figures/image_3.3.4.2.png}
+    \caption{Bruck Algorithm: Logarithmic exchange steps where processes R0-R3 build full buffers through power-of-two distance swaps.}
+    \label{fig:bruck_algorithm}
+\end{figure}
+
+%===========================================================================
+\section{Classification of Collective Operations}
+
+\label{sec:collective-classification}
+ 
+MPI collectives are classified by the direction and scope of their
+communication pattern into four categories:
+ 
+\begin{itemize}
+  \item \textbf{One to All:}
+        \ppinline{MPI\_Bcast}, \ppinline{MPI\_Scatter},
+        \ppinline{MPI\_Scatterv}
+ 
+  \item \textbf{All to One:}
+        \ppinline{MPI\_Gather}, \ppinline{MPI\_Gatherv},
+        \ppinline{MPI\_Reduce}
+ 
+  \item \textbf{All to All:}
+        \ppinline{MPI\_Allgather}, \ppinline{MPI\_Allgatherv},
+        \ppinline{MPI\_Allreduce}, \ppinline{MPI\_Alltoall},
+        \ppinline{MPI\_Reduce\_scatter}
+ 
+  \item \textbf{Synchronisation / Scan:}
+        \ppinline{MPI\_Barrier}, \ppinline{MPI\_Scan} (prefix
+        reduction)
+\end{itemize}
+ 
+\noindent
+The \ppterm{One to All} and \ppterm{All to One} categories require a
+designated \ppterm{root} rank to be specified identically across all
+participating processes. The \ppterm{All to All} operations have no
+root — every rank is symmetric after the call. \ppinline{MPI\_Barrier}
+is the only collective the MPI standard guarantees to be globally
+synchronising; \ppinline{MPI\_Scan} computes an \ppterm{inclusive
+prefix reduction} so that rank~$r$ receives the result over ranks
+$0, 1, \ldots, r$.
+%===========================================================================
+\section{One-Sided Remote Memory Access}
+\label{sec:rma}
+
+All primitives discussed so far are \ppterm{two-sided}: a send on one
+process must be matched by a receive on another. \ppterm{One-sided
+communication} (RMA) decouples data movement from synchronisation — a
+process can write to or read from another process's memory without that
+process calling any matching MPI routine at the moment of transfer.
+
+Before any one-sided operation, each process exposes a region of local
+memory as a \ppterm{window} via \ppinline{MPI\_Win\_create}. Remote
+processes then target that window using \ppinline{MPI\_Put} (write) or
+\ppinline{MPI\_Get} (read), while the target remains entirely passive.
+One-sided calls must be enclosed within an \ppterm{access epoch} — opened
+and closed by either \ppinline{MPI\_Win\_fence} (a collective barrier
+approach) or a \ppinline{MPI\_Win\_lock} / \ppinline{MPI\_Win\_unlock}
+pair (passive-target approach) — to guarantee visibility of the
+transferred data.
+
+\begin{ppnote}[title={Reading Assignment:}]
+  The following RMA routines are recommended for self-study:
+  \begin{itemize}
+    \item \textbf{Window management:}
+          \ppinline{MPI\_Win\_create}, \ppinline{MPI\_Win\_fence},
+          \ppinline{MPI\_Win\_lock} / \ppinline{MPI\_Win\_unlock},
+          \ppinline{MPI\_Win\_flush}, \ppinline{MPI\_Win\_flush\_all}
+    \item \textbf{Data movement:}
+          \ppinline{MPI\_Put}, \ppinline{MPI\_Get}
+  \end{itemize}
+\end{ppnote}
+
+\begin{pppitfall}[title={Pitfall:}]
+  One-sided operations not enclosed within a proper epoch constitute
+  \ppterm{undefined behaviour}. The transfer may silently succeed on a
+  small cluster but corrupt data at scale. Always use explicit epoch
+  management.
+\end{pppitfall}
+
+%=========================================================================
+\section{Problems and Solutions}
+\label{sec:problems}
+
+The following questions were raised during the lecture or are
+representative exercises that reinforce the material in this module.
+
+\begin{ppexercises}
+\ppexercise{Does every collective act as a barrier, forcing all processes to wait for one another?
+
+\medskip
+\textbf{Solution:} No. The MPI standard only guarantees that a blocking collective does not
+return until the call is locally complete — meaning the calling process's buffers are safe to reuse.
+It does \emph{not} guarantee that every other rank has also returned from its matching call by that point.
+The sole exception is \texttt{MPI\_Barrier}, which is a global synchronisation point.
+In practice many implementations introduce an implicit synchronisation point for tree-based operations.
+However, relying on this for correctness is non-portable. If global synchronisation is required,
+use \texttt{MPI\_Barrier} explicitly.}
+\end{ppexercises}
+
+\begin{ppexercises}
+\ppexercise{Wouldn't it be simpler to have a common shared bus so that everyone could just read the broadcast data from it?
+
+\medskip
+\textbf{Solution:} A supercomputer is not a single shared bus. The memory hierarchy spans
+multiple levels of interconnect: within a processor, data moves over a PCIe or on-chip fabric;
+across sockets on the same motherboard, QPI or UPI links are used (${\sim}80\,\text{ns}$,
+${\sim}60\,\text{GB/s}$); across nodes, InfiniBand HDR or Ethernet
+(${\sim}1\text{--}2\,\mu\text{s}$, ${\sim}25\,\text{GB/s}$).
+There is no single shared medium that all processes can read from simultaneously.
+MPI maps algorithms (e.g.\ recursive doubling) onto this heterogeneous topology,
+exploiting locality and minimizing inter-node communication.}
+\end{ppexercises}
+
+\begin{ppexercises}
+\ppexercise{Can different ranks call different collectives in a different order?
+
+\medskip
+\textbf{Solution:} No. The MPI standard imposes a weak ordering rule: collectives
+on the same communicator must be issued in the \emph{same sequence} by all processes.
+If rank~0 calls \texttt{MPI\_Bcast} followed by \texttt{MPI\_Reduce}, every other rank must issue
+the calls in the same order. Divergent control flow is undefined behaviour and will typically
+deadlock or corrupt results, since collectives are matched by order of issue, not by tag.}
+\end{ppexercises}
+
+\begin{ppexercises}
+\ppexercise{What if I wanted an \texttt{int}, then some space, then a \texttt{double}?
+Would the compiler adding padding between the fields break the displacements I compute?
+
+\medskip
+\textbf{Solution:} No — and this is precisely why \texttt{MPI\_Get\_address} is used
+instead of computing offsets by hand with \texttt{sizeof} or pointer arithmetic.
+It obtains the actual byte address of each field \emph{after} the compiler has laid the
+struct out in memory, padding included. Subtracting the base address yields the true displacement,
+so the derived datatype describes the real in-memory layout without the programmer needing to
+know how many pad bytes were inserted. This remains correct even if alignment changes due to
+compiler or architecture.}
+\end{ppexercises}
+
+ %===========================================================================
+\section{References}
+ 
+\begin{itemize}
+  \item COL\,380 --- Subodh Sharma, \textit{Introduction to Parallel and
+        Distributed Programming}, Course Slides, Lecture~20: MPI Collectives,
+        IIT Delhi, March 2026.
+  \item Subodh Kumar, \textit{Introduction to Parallel Programming}, Lecture
+        Notes.
+\end{itemize}
+ 
+%===========================================================================
+\section{Contribution Statement}
+ 
+This chapter was transcribed and compiled as part of the COL\,380 assignment.
+The contributions were divided as follows:
+
+
+\begin{itemize}
+  \item \textbf{Pramod Kumar Meena} (2023CS51175) prepared:
+    \begin{itemize}
+      \item MPI DataTypes
+        \begin{itemize}
+          \item Primitive types and typemap definition
+          \item Derived DataTypes: \ppinline{MPI\_Type\_create\_struct}
+          \item Derived DataTypes: \ppinline{MPI\_Type\_contiguous}
+          \item Derived DataTypes: \ppinline{MPI\_Type\_vector}
+          \item Derived DataTypes: \ppinline{MPI\_Type\_indexed}
+        \end{itemize}
+    \item Key Takeaways
+    \end{itemize}
+\end{itemize}
+
+
+\begin{itemize}
+  \item \textbf{Nishchay Sandeep Patil} (2023CS10269) prepared:
+    \begin{itemize}
+    \item Collective Communication
+        \begin{itemize}
+          \item Are Collectives Always Synchronizing?
+          \item Do Collectives Carry Ordering Semantics?
+          \item Why Use Collectives?
+        \end{itemize}
+    \item Key Takeaways
+    \end{itemize}
+\end{itemize}
+
+
+
+\begin{itemize}
+  \item \textbf{Ram Charan Gangadevulla} (2023CS10833) prepared:
+    \begin{itemize}
+      \item Classification of Collective Operations
+      \item One-Sided Remote Memory Access
+        \begin{itemize}
+          \item Synchronisation using fence and lock/unlock epochs
+        \end{itemize}
+      \item Problems and Solutions
+        \begin{itemize}
+          \item Communication architecture and broadcast design
+          \item Ordering constraints in collective calls
+          \item Derived datatype alignment and padding
+        \end{itemize}
+    \end{itemize}
+\end{itemize}
+
+
+\begin{itemize}
+  \item \textbf{Avni Aggarwal} (2022CS11605) prepared:
+    \begin{itemize}
+      \item Collective Communication Primitives
+        \begin{itemize}
+          \item \ppinline{MPI\_Bcast} semantics (blocking vs. non-blocking)
+          \item \ppinline{MPI\_Reduce} and \ppinline{MPI\_Scan} tree-based reduction patterns
+          \item Data aggregation patterns: \ppinline{MPI\_Gather}, \ppinline{MPI\_Scatter}, and All/Vector variants
+          \item \ppinline{MPI\_Alltoall} matrix transpose logic and the \textbf{Bruck Algorithm} for logarithmic efficiency
+        \end{itemize}
+      \item Technical analysis of topology-aware performance and recursive doubling complexity
+    \end{itemize}
+\end{itemize}
