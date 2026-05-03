@@ -1,0 +1,535 @@
+\chapter{Lecture 12: Mutual Exclusion (Peterson's Algorithm)}
+
+\section{Recap: Lecture 11}
+     In the previous lecture, we discussed the properties of
+synchronisation,
+mainly safety and liveness. Safety ensures that incorrect states are
+never
+reached, while liveness guarantees that progress is eventually made. We
+also compared different progress guarantees like deadlock-free,
+starvation-free, lock-free and wait-free, and how these differ based on
+whether everyone progresses or only some thread progresses.
+
+\begin{ppnote}
+     : A key takeaway was the flush operation (OpenMP flush),
+     which ensures memory visibility by forcing threads to write
+     back their temporary cached values and reload updated values
+     from memory. However, flush does not provide mututal
+     exclusion or atomicity, meaning it cannot prevent race
+     conditions on its own.
+\end{ppnote}
+
+Finally, we covered core atomic operations implemented in hardware
+such as Test-and-Set (TAS), Fetch-and-Add (FAA), and Compare-and-Swap
+(CAS). We then saw an example of how TAS can be used to implement a
+spinlock, while FAA is useful for atomic counters but has limitations
+like overflow and contention. Then we saw how CAS can be used to
+implement
+lock-free data structures and demonstrated this through a lock-free
+stack implementation.
+
+\section{Overview}
+This lecture focuses on the problem of mutual exclusion, which is
+a core requirement in parallel programming. The main focus then shifts
+to how synchronization primitives such as mutual exclusion can be
+implemented purely through software algorithms, effectively simulating
+hardware level atomic primitives. We then discuss two classic algorithms
+for mutual exclusion: Peterson's Algorithm for two threads, and the
+Bakery Algorithm for n threads. We then analyze the correctness of these
+algorithms in terms of safety, liveness, and fairness properties.
+
+\section{Mutual Exclusion}
+\begin{ppnote}
+     : Mutual exclusion is a fundamental concept in concurrent
+programming
+     that ensures that only one thread can access a critical section of
+code
+     at a time. This is crucial for preventing race conditions and
+ensuring
+     the correctness of concurrent programs.
+\end{ppnote}
+\begin{ppkey}
+     : Key properties of mutual exclusion algorithms include:
+     \begin{itemize}
+         \item \textbf{Safety}: Only one thread can be in the critical
+         section at a time.
+         \item \textbf{Liveness}: If a thread wants to enter the critical
+         section, it will eventually be able to do so.
+         \item \textbf{Fairness}: No thread should be indefinitely
+         delayed from entering the critical section (i.e., no
+starvation).
+     \end{itemize}
+\end{ppkey}
+
+\section{Peterson's Algorithm}
+Peterson's Algorithm is a software-based mutual exclusion algorithm
+designed for
+two threads. It uses two shared variables: a boolean flag array to
+indicate
+whether a thread is interested in entering the critical section, and a
+shared
+variable victim to determine which thread should yield in case both want
+to
+enter simultaneously.
+
+\begin{ppprogram}{Peterson's Algorithm for Mutual
+Exclusion}{prog:peterson}
+\begin{lstlisting}{language=C}
+     public void lock(){
+         flag[i] = true;
+         victim = i;
+
+         while (flag[j] && victim == i){
+             // Spin wait
+         }
+     }
+
+     public void unlock(){
+         flag[i] = false;
+     }
+\end{lstlisting}
+\end{ppprogram}
+
+\subsection*{Working of Peterson's Algorithm}
+The lock function begins by setting flag[i] to true, which means thread i 
+announces its interest to enter into the critical section. Then it sets 
+victim = i, which means it voluntarily gives priority to another thread in 
+case of a clash. After that thread i enters into the while loop, where it
+checks whether the other thread is interested as well by checking the 
+condition flag[j] = true and the current victim is thread i itself. If
+either the other thread is not interested or victim changes, thread i can
+enter into the critical section. When thread i finishes execution in the 
+critical section, it calls for unlock and sets flag[i] = false, indicating
+it is no longer interested, allowing the other thread to proceed.
+
+\subsection*{Proof of Mutual Exclusion for Peterson's Algorithm}
+Consider two threads $A$ and $B$ executing Peterson's mutual exclusion algorithm.
+The shared variables are:
+\[
+flag[A], flag[B] \in \{true,false\}, \quad victim \in \{A,B\}.
+\]
+
+Thread $A$ enters the critical section only after executing:
+\[
+flag[A] := true, \quad victim := A,
+\]
+and waiting until:
+\[
+\neg(flag[B] \land victim = A).
+\]
+
+Similarly, thread $B$ enters the critical section only after executing:
+\[
+flag[B] := true, \quad victim := B,
+\]
+and waiting until:
+\[
+\neg(flag[A] \land victim = B).
+\]
+
+\textbf{Claim:} Both threads cannot be in the critical section simultaneously.
+
+\textbf{Proof:} Assume for contradiction that both $A$ and $B$ are inside the critical
+section at the same time. Since $A$ is in the critical section, its while condition
+must be false:
+\[
+\neg(flag[B] \land victim = A).
+\]
+Since $B$ is also in the critical section, its while condition must also be false:
+\[
+\neg(flag[A] \land victim = B).
+\]
+
+However, since both threads are attempting to enter the critical section, we must have:
+\[
+flag[A] = true \quad \text{and} \quad flag[B] = true.
+\]
+
+Substituting into the conditions above, we obtain:
+\[
+\neg(true \land victim = A) \implies victim \neq A,
+\]
+and
+\[
+\neg(true \land victim = B) \implies victim \neq B.
+\]
+
+Thus,
+\[
+victim \neq A \quad \text{and} \quad victim \neq B,
+\]
+which is impossible because $victim$ can take only one value from $\{A,B\}$.
+
+This contradiction shows that both threads cannot be inside the critical section
+simultaneously.
+
+Hence, Peterson's algorithm satisfies \textbf{mutual exclusion}.
+\hfill $\blacksquare$
+
+\subsection*{Proof of Deadlock Freedom for Peterson's Algorithm}
+\begin{ppnote}
+    : A deadlock is a situation in a concurrent system where two or more 
+    processes/threads are permanently stuck waiting for each other,
+    so none of them can proceed further.\newline
+    Deadlock freedom is a property of a synchronisation algorithm
+    which guarantees that the system will never reach a state where
+    all threads are stuck forever waiting.
+\end{ppnote}
+
+Consider two threads $A$ and $B$ executing Peterson's algorithm. Each thread sets
+its interest flag to true and assigns itself as the victim:
+
+\[
+flag[A] := true, \quad victim := A
+\]
+\[
+flag[B] := true, \quad victim := B
+\]
+
+Thread $A$ waits while:
+\[
+flag[B] = true \;\land\; victim = A
+\]
+
+Thread $B$ waits while:
+\[
+flag[A] = true \;\land\; victim = B
+\]
+
+Assume for contradiction that both threads are deadlocked, meaning both are
+stuck in their while loops forever. Then both waiting conditions must hold
+simultaneously:
+
+\[
+flag[B] = true \;\land\; victim = A
+\]
+and
+\[
+flag[A] = true \;\land\; victim = B
+\]
+
+From these conditions, we obtain:
+\[
+victim = A \quad \text{and} \quad victim = B
+\]
+
+This is a contradiction, since the shared variable $victim$ can store only one
+value at a time, either $A$ or $B$.
+
+Hence, both threads cannot be stuck waiting simultaneously, and therefore at
+least one thread must eventually enter the critical section.
+
+Thus, Peterson's algorithm satisfies \textbf{deadlock-freedom}.
+\hfill $\blacksquare$
+
+\subsection*{Proof of Starvation Freedom for Peterson's Algorithm}
+\begin{ppnote}
+    : Starvation freedom means that every thread must eventually be allowed 
+    to enter the critical section.
+\end{ppnote}
+\begin{ppkey}
+    : The lock() operation can be divided into two parts:-
+    \begin{itemize}
+        \item \textbf{Doorway section:} must complete in a finite number of steps.
+        \item \textbf{Waiting section:} may take an unbounded number of steps.
+    \end{itemize}
+\end{ppkey}
+\begin{ppnote}
+    : Bounded waiting guarantees that once a thread requests to enter the critical
+    section, there exists a finite upper bound on how many times the other threads
+    can enter the critical section before that thread is allowed to enter.
+    For two threads $A$ and $B$, bounded-waiting means that there exists a constant
+    $r$ such that:
+
+    \[
+    D_A^k \rightarrow D_B^j \;\;\Rightarrow\;\; CS_A^k \rightarrow CS_B^{j+r}
+    \]
+
+    where $D_A^k$ denotes the $k^{th}$ doorway execution of thread $A$, and
+    $CS_A^k$ denotes the corresponding $k^{th}$ entry of thread $A$ into the
+    critical section.
+
+    This ensures that thread $B$ cannot overtake thread $A$ more than $r$ times after
+    $A$ has begun trying to enter the critical section.
+\end{ppnote}
+\begin{ppkey}
+    : Bounded waiting implies starvation freedom by definition. To prove that peterson's 
+    algorithm is starvation free, we would prove that it has bounded wait.
+\end{ppkey}
+
+
+
+In Peterson's algorithm, the \texttt{lock()} procedure for thread $i$ is:
+
+\[
+flag[i] := true;
+\]
+\[
+victim := i;
+\]
+\[
+\text{while }(flag[j] \land victim = i)\{\}
+\]
+
+Thus, the \textbf{doorway section} consists of:
+\[
+flag[i] := true \quad \text{and} \quad victim := i,
+\]
+and the \textbf{waiting section} is the while-loop.
+
+Let threads be $A$ and $B$. Assume that thread $A$ completes its doorway section
+before thread $B$ completes its doorway section, i.e.,
+\[
+D_A^k \rightarrow D_B^j.
+\]
+
+After completing its doorway section, thread $A$ has executed:
+\[
+flag[A] := true \quad \text{and} \quad victim := A.
+\]
+
+When thread $B$ completes its doorway section, it executes:
+\[
+flag[B] := true \quad \text{and} \quad victim := B.
+\]
+
+Therefore, after $D_B^j$ finishes, the value of the shared variable
+\texttt{victim} becomes:
+\[
+victim = B.
+\]
+
+Now thread $A$ evaluates its waiting condition:
+\[
+flag[B] \land (victim = A).
+\]
+
+Even if $flag[B] = true$, since $victim = B$, we have:
+\[
+(victim = A) = false.
+\]
+
+Thus, the waiting condition becomes false, and thread $A$ cannot be forced to
+wait. Hence thread $A$ must enter the critical section before thread $B$ can
+enter its critical section.
+
+Therefore, if $D_A^k \rightarrow D_B^j$, then:
+\[
+CS_A^k \rightarrow CS_B^j.
+\]
+
+This implies that thread $B$ cannot overtake thread $A$ even once after $A$
+finishes its doorway section. Hence the bounded-waiting parameter for Peterson's
+algorithm is:
+\[
+r = 0.
+\]
+
+Thus, Peterson's mutual exclusion algorithm satisfies \textbf{bounded-waiting}.
+\hfill $\blacksquare$
+
+\subsection*{Properties of Peterson's Algorithm}
+\begin{itemize}
+    \item \textbf{Mutual Exclusion:-} As seen above in the proof, peterson's algorithm
+    ensures that the threads are never allowed to enter the critical section
+    simultaneously, since at any time only one thread can proceed while the 
+    other is forced to wait.
+    \item \textbf{Deadlock freedom:-} Peterson's algorithm guarantees that the system
+    always makes progress, meaning that if both threads attempt to enter the critical
+    section, at least one of them will eventually succeed.
+    \item \textbf{Starvation freedom:-} Peterson's algorithm ensures that no thread
+    can be forced to wait indefinitely. If a thread indicates interest in entering
+    the critical section, it will eventually be allowed to enter, since the other
+    thread cannot repeatedly overtake it due to the bounded-waiting property.
+\end{itemize}
+
+\begin{pppitfall}
+    \begin{itemize}
+        \item Peterson's algorithm is designed only for two threads. It cannot 
+        guarantee mutual exclusion in case there are more than two threads 
+        present. Consider there are $n$ threads and WLOG thread $T_1$ sets 
+        its flag to true and becomes the victim. Now suppose thread $T_2$ and 
+        thread $T_3$ also set their flags to true and try to enter the critical 
+        section. Since Peterson's algorithm uses only a single shared variable 
+        \texttt{victim}, the last thread to write to \texttt{victim} will overwrite 
+        the previous value. As a result, the algorithm cannot correctly represent 
+        the pairwise conflict among multiple threads. In this situation, it is 
+        possible that two threads, say $T_2$ and $T_3$, both observe that they 
+        are not the victim and proceed past the waiting condition simultaneously,
+        causing both of them to enter the critical section at the same time.
+        Hence, Peterson's algorithm does not scale beyond two threads and fails
+        to guarantee mutual exclusion for $n>2$.
+        \item It assumes a strong memory consistency model (sequential consistency).
+        Peterson relies on the correct visibility and ordering of writes to flag and 
+        victim. Under weak memory models, writes can be reordered or not immediately
+        visible to the other processor, meaning both threads might incorrectly
+        observe stale values and enter the critical section simultaneously.
+        Without memory fences (flush/mfence), the algorithm may break.
+    \end{itemize}
+\end{pppitfall}
+
+\section{Bakery Algorithm}
+Bakery Algorithm is a software-based mutual exclusion algorithm which works for 
+n threads, unlike peterson's algorithm which works for only 2 threads.
+\begin{ppprogram}{Bakery algorithm for mutual exclusion}{prog:Bakery}
+    \begin{lstlisting}[language=Java]
+    class Bakery implements Lock {
+        Boolean[] flag;
+        Integer[] label;
+        int n;
+
+        public Bakery(int n){
+            this.n = n;
+            flag = new Boolean[n];
+            label = new Integer[n];
+
+            for(int i = 0; i < n; i++){
+                flag[i] = false;
+                label[i] = 0;
+            }
+        }
+
+        private int maxLabel(){
+            int mx = 0;
+            for(int i = 0; i < n; i++){
+                mx = Math.max(mx, label[i]);
+            }
+            return mx;
+        }
+
+        public void lock(int i){
+            flag[i] = true;
+            label[i] = 1 + maxLabel();  
+
+            for(int j = 0; j < n; j++){
+                if(j == i) continue;
+
+                while(flag[j] == true &&
+                    (label[j] < label[i] ||
+                    (label[j].equals(label[i]) && j < i))){
+                    // busy wait
+                }
+            }
+        }
+
+        public void unlock(int i){
+            flag[i] = false;
+        }
+    }
+    \end{lstlisting}
+\end{ppprogram}
+
+\subsection*{Working of Bakery Algorithm}
+
+When a thread $i$ wants to enter the critical section, it first sets
+\[
+flag[i] := true,
+\]
+which indicates that the thread is interested in entering the critical section.
+Then it chooses a label (token number) using:
+\[
+label[i] := 1 + \max(label[0], label[1], \dots, label[n-1]).
+\]
+This ensures that the chosen label is greater than all existing labels.
+
+After choosing its label, thread $i$ checks every other thread $j$. If thread
+$j$ is not interested (i.e., $flag[j] = false$), then it is ignored. However, if
+thread $j$ is interested, thread $i$ must wait as long as thread $j$ has higher
+priority.
+
+Priority is decided using lexicographic ordering of the pair $(label[j], j)$.
+Thread $j$ has higher priority than thread $i$ if:
+\[
+(label[j], j) < (label[i], i),
+\]
+which means either:
+\[
+label[j] < label[i],
+\]
+or
+\[
+label[j] = label[i] \;\; \text{and} \;\; j < i.
+\]
+
+Thus, thread $i$ waits while there exists some other thread $j$ such that
+$flag[j] = true$ and $(label[j], j) < (label[i], i)$. Once no such thread exists,
+thread $i$ enters the critical section.
+
+After completing the critical section, thread $i$ releases the lock by setting:
+\[
+flag[i] := false.
+\]
+
+This ensures that only the thread with the smallest lexicographic label enters
+the critical section, thereby guaranteeing mutual exclusion and fairness.
+
+\section{Problems and Solution}
+\begin{itemize}
+    \item \textbf{Question 1:} Why can Peterson's algorithm fail on modern
+    processors even if the logic is correct?\newline
+    \textbf{Solution} Peterson assumes sequential consistency. Under weak memory
+    models, writes to flag[i] and victim may be reordered or not immediately
+    visible, so both threads may observe stale values and enter the critical
+    section simultaneously. Memory fences are required to enforce ordering.
+    \item \textbf{Question 2:} Suppose both threads set their flags to true. 
+    What decides which thread enters CS first?\newline
+    \textbf{Solution} The last write to victim decides. If victim=A,
+    then A waits and B enters. If victim=B, then B waits and A enters.
+    \item \textbf{Question 3:} What is the drawback of Peterson's waiting
+    loop compared to a blocking mutex?\newline
+    \textbf{Solution} It performs busy waiting (spinning), wasting CPU 
+    cycles while waiting, unlike mutexes that may suspend the thread.
+    \item \textbf{Question 4:} If two threads choose the same label in 
+    the Bakery algorithm, how is the tie broken?\newline
+    \textbf{Solution} Using lexicographic ordering: thread with smaller 
+    thread id wins. Compare (label[i], i).
+    \item \textbf{Question 5:} Why does Bakery guarantee starvation freedom?\newline
+    \textbf{Solution} Labels increase monotonically and entry order is based on smallest 
+    (label,id). Since every thread eventually gets the smallest label among 
+    waiting threads, it must eventually enter the critical section.
+\end{itemize}
+
+\section{Key Takeaways}
+
+\begin{itemize}
+    \item \textbf{Mutual exclusion} is a fundamental requirement in parallel
+    programming to ensure that at most one thread enters the critical section
+    at a time, thereby preventing race conditions.
+
+    \item A correct mutual exclusion algorithm must satisfy three major
+    properties: \textbf{safety} (mutual exclusion), \textbf{liveness}
+    (deadlock-freedom/progress), and \textbf{fairness} (bounded waiting /
+    starvation freedom).
+
+    \item \textbf{Peterson's Algorithm} is a classic \textbf{software-based}
+    mutual exclusion algorithm designed specifically for \textbf{two threads}.
+    It uses shared variables \texttt{flag[]} and \texttt{victim} to coordinate
+    access to the critical section.
+
+    \item Peterson's algorithm satisfies \textbf{mutual exclusion},
+    \textbf{deadlock freedom}, and \textbf{bounded waiting} (with bounded-waiting
+    parameter $r = 0$) under a strong memory consistency model.
+
+    \item Peterson's algorithm has practical limitations: it does not scale
+    beyond two threads and may fail under \textbf{weak memory models} without
+    additional memory fences.
+
+    \item The \textbf{Bakery Algorithm} extends mutual exclusion to $n$ threads
+    using a label mechanism and lexicographic ordering, thereby ensuring
+    both mutual exclusion and fairness.
+
+\end{itemize}
+
+\section{References}
+\begin{itemize}
+    \item COL 380 - Subodh Sharma, Introduction to Parallel and Distributed Programming,
+    Lecture 12 Slides, Feb 9, 2026.
+    
+    \item Maurice Herlihy and Nir Shavit, \textit{The Art of Multiprocessor Programming},
+    Morgan Kaufmann.
+\end{itemize}
+
+\section{Contribution Statement}
+This chapter was transcribed and compiled individually by
+Lakshaya Jain (2022MT11933) as part of the COL 730 assignment.
+
